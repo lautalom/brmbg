@@ -113,7 +113,7 @@ v0.1.0 was rerun the same evening for the speed comparison. Both versions were f
 | `--delta-skip` | 9.96 FPS | 10.79 FPS |
 | Keyframes / skipped | 196 / 104 | 163 / 137 |
 
-The v2 binary is 1,759,728 bytes (v0.1.0: 1,210,864). Cold start was 175-192 ms and the single-photo median 144-150 ms. Peak RSS for the full bench run was 170 MiB. PNG cutouts of the five photos are byte-identical to v0.1.0 when no v2 options are used.
+The v2 binary is 1,821,168 bytes (v0.1.0: 1,210,864). Cold start was 175-192 ms and the single-photo median 144-150 ms. Peak RSS for the full bench run was 170 MiB. PNG cutouts of the five photos are byte-identical to v0.1.0 when no v2 options are used.
 
 ### Apple M6
 
@@ -125,7 +125,7 @@ Same clip, decoded and encoded to H.264 MP4 on a solid background, so these are 
 | `--delta-skip` | 16.90 FPS | 17.54 FPS |
 | Keyframes / skipped | 196 / 104 | 163 / 137 |
 
-The v2 binary is 1,218,802 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
+The v2 binary is 1,251,954 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
 
 Largest difference between Linux and Mac masks, in 8-bit levels:
 
@@ -180,11 +180,47 @@ The 10 s 1080p bench clip with a transparent background:
 
 Real photos gain less. Window frames in `04_busy_street.jpg` and earrings in `01_portrait_hair.jpg` get sharper, the hairline in `01_portrait_hair.jpg` does not visibly change, and the bird and post in `05_highres_4k.jpg` get a jagged fringe. The added GPU time was 0.7-4.2 ms per photo, within run-to-run noise, plus 40 MiB of GPU memory.
 
+### Decontamination
+
+`bench/decontaminate_quality.py` runs the Vulkan kernels on 12 synthetic scenes with a known foreground color. Values are the mean absolute color error at soft pixels, in 8-bit levels. The kernel's constants were tuned on these scenes and the bench photos.
+
+| Alpha given to the kernel | No decontamination | v0.1.0 | v2 |
+| --- | ---: | ---: | ---: |
+| True alpha | 54.6 | 36.6 | 5.7 |
+| Reduced to 1024x1024 and blurred, like the model's mask | 48.4 | 44.6 | 9.4 |
+
+On the bench photos, a stray hair in `01_portrait_hair.jpg` loses the orange of the wall behind it, and the green fringe on the mane in `03_pet.jpg` shrinks but does not go away, because the mask keeps some of that grass as solid. Two spots get worse: the lit side of the post in `05_highres_4k.jpg` turns darker, and a faint poster in the half-transparent building in `04_busy_street.jpg` is washed out. In a clip with fast motion, still pixels vary more between frames (mean 1.28 levels against 0.69). It adds about 0.65 ms per 1080p frame and 2.7 ms at 4K on the Radeon 890M.
+
+### Zoom
+
+Cutouts of the portrait, car and lion pasted onto four backgrounds, 12 images per size. Boundary error is the mean absolute alpha error within 8 px of the true edge. The true masks came from this same model at full size, which favors it.
+
+| Subject box, share of frame | Without `--zoom` | With `--zoom` | Second pass used |
+| --- | ---: | ---: | ---: |
+| 2% | 29.2% | 27.6% | 3 of 12 |
+| 5% | 23.3% | 19.9% | 8 of 12 |
+| 10% | 20.0% | 16.1% | 10 of 12 |
+| 25% | 18.4% | 18.4% | 0 of 12 |
+
+The lion at 10% got worse on some backgrounds. On `05_highres_4k.jpg` zoom removes the post and keeps the bird; GPU time went from 183 to 288 ms on the Radeon 890M and from 88 to 168 ms on the M6.
+
+### Output size
+
+With `--bg '#ffffff'`, in bytes:
+
+| Photo | PNG | WebP | JPEG (quality 92) |
+| --- | ---: | ---: | ---: |
+| `01_portrait_hair.jpg` | 4,425,292 | 3,415,178 | 1,037,526 |
+| `02_product.jpg` | 215,747 | 171,052 | 66,705 |
+| `03_pet.jpg` | 1,146,187 | 833,604 | 284,070 |
+| `04_busy_street.jpg` | 2,539,740 | 2,266,612 | 736,912 |
+| `05_highres_4k.jpg` | 175,661 | 113,224 | 372,259 |
+
 ## Checks and zero-network proof
 
 1. `blood check`: `ok: check` (macOS and Linux).
 2. `blood lint`: `ok: 0 lint findings` (macOS and Linux).
-3. `blood test`: `53/53` passed on macOS Metal and on Linux Radeon 890M Vulkan.
+3. `blood test`: `63/63` passed on macOS Metal and on Linux Radeon 890M Vulkan.
 4. `package.blood` capabilities omit `.Net` across all three packages:
    - `pkg/rmbg_core/package.blood`: `caps: []`, `test_caps: []`, `Dep { name: "image", source: .Blood, caps: [] }`
    - `pkg/rmbg_metal/package.blood`: `caps: []`, `test_caps: []`, `ffi: Ffi { symbols: ["rmbg_metal_*"], ... }`

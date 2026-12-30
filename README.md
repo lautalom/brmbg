@@ -46,14 +46,31 @@ The v0.1.0 download has none of the options marked (v2). They need a build from 
 ./brmbg --in photo.jpg --out cut.png --bg "blur:14"
 ./brmbg --in photo.jpg --out cut.png --bg "#00FF00" --feather 2
 ./brmbg --in photo.jpg --out cut.png --bg bg.png --raw-alpha mask.png
+./brmbg --in photo.jpg --out card.jpg --bg "#FFFFFF" --quality 85
 cat photo.jpg | ./brmbg --in - --out - > cut.png
 ```
 
 `--model` is optional (v2). Without it, brmbg uses `$BRMBG_MODEL`, then looks for `isnet-general-use.fp16.rmbg` next to the executable and in `$XDG_DATA_HOME/brmbg/` (`~/.local/share/brmbg/` by default). In v0.1.0, pass `--model isnet-general-use.fp16.rmbg`.
 
-Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientation is applied (v2). Output is PNG, or lossless WebP when `--out` ends in `.webp` (v2, 16384 px per side at most). With `--in -` or `--out -` (v2, single images only) status text goes to stderr; `--format webp` selects WebP for stdout.
+Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientation is applied (v2). Output is PNG, or lossless WebP when `--out` ends in `.webp` (v2, 16384 px per side at most). With `--in -` or `--out -` (v2, single images only) status text goes to stderr; `--format webp` or `--format jpg` selects the format for stdout.
+
+`--out x.jpg` (v2) writes a JPEG. JPEG has no transparency, so it needs `--bg` with a color, an image or `blur:<r>`. `--quality 1..100` defaults to `92`. Any other extension, such as `.bmp`, is an error unless `--format` is given; a name without an extension is written as PNG.
+
+`--decontaminate` removes the old background's color from soft edges such as hair and fur, for photos and video. It does not change the mask, so background the mask keeps as solid subject stays. In v2 it was rewritten and has a much stronger effect. It can flatten detail in areas the mask leaves half transparent.
 
 `--refine-edges` (v2, also for video) uses the full-resolution photo to sharpen the edge of the 1024x1024 mask. It helps with thin, high-contrast detail such as jewelry, window frames and stray hairs. Where the subject and background have similar colors it can leave a ragged edge, so it is off by default.
+
+### Small subjects and picking one subject (v2)
+
+```sh
+./brmbg --in photo.jpg --out bird.png --zoom
+./brmbg --in photo.jpg --out taxi.png --region 200,2480,650,290
+```
+
+- `--zoom` runs the model a second time on a crop around the subject when that gives the subject at least 1.5 times more of the model's resolution per side. If the subject is larger, or the second pass drops a separate subject the first one found, the output is the same as without `--zoom`. It can drop things attached to the subject, such as the post a bird sits on. It adds one more model run when it applies, and it cannot recover a subject the first pass missed.
+- `--region X,Y,W,H` keeps only the subject found in that rectangle, in pixels of the photo as a viewer shows it. Everything outside is transparent or shows `--bg`. If the rectangle cuts through a subject, the cutout ends in a straight line there, so leave some room. In a batch the same rectangle applies to every photo.
+
+Both work for photos and batches, not video, and cannot be combined.
 
 ### Product photos (v2)
 
@@ -75,7 +92,7 @@ Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientati
 ./brmbg --in photos_dir --out out_dir --format webp
 ```
 
-One engine is loaded for the whole directory. A file that fails is reported on stderr and the rest continue; the exit code is 1 if any failed (v2). When two inputs would write the same name, such as `a.jpg` and `a.png`, they become `a_jpg.png` and `a_png.png` (v2). brmbg refuses to overwrite an input (v2).
+One engine is loaded for the whole directory. A file that fails is reported on stderr and the rest continue; the exit code is 1 if any failed (v2). `--format jpg` with `--bg` writes JPEGs. When two inputs would write the same name, such as `a.jpg` and `a.png`, they become `a_jpg.png` and `a_png.png` (v2). brmbg refuses to overwrite an input (v2).
 
 ### Video
 
