@@ -207,11 +207,12 @@ cp "$BIN" exe/brmbg
 bare() { env -u BRMBG_MODEL -u XDG_DATA_HOME HOME="$work/nohome" "$@" --in up.jpg --out m.png; }
 missing_model() {
     local err
-    err="$(bare env BRMBG_MODEL="$work/none.rmbg" XDG_DATA_HOME="$work/noxdg" "$work/exe/brmbg" 2>&1)" && return 1
+    err="$(bare env XDG_DATA_HOME="$work/noxdg" "$work/exe/brmbg" 2>&1)" && return 1
     echo "$err"
-    [[ "$err" == *"$work/none.rmbg"* && "$err" == *"$work/exe/isnet-general-use.fp16.rmbg"* && "$err" == *"$work/noxdg/brmbg/"* ]]
+    [[ "$err" == *"$work/exe/isnet-general-use.fp16.rmbg"* && "$err" == *"$work/noxdg/brmbg/"* ]]
 }
 check "model: the error lists every path tried" missing_model
+check "model: a missing BRMBG_MODEL is an error" fails_with "points to a missing file" bare env BRMBG_MODEL="$work/none.rmbg" "$work/exe/brmbg"
 check "model: BRMBG_MODEL" bare env BRMBG_MODEL="$MODEL" "$work/exe/brmbg"
 ln -s "$MODEL" xdg/brmbg/isnet-general-use.fp16.rmbg
 check "model: XDG_DATA_HOME" bare env XDG_DATA_HOME="$work/xdg" "$work/exe/brmbg"
