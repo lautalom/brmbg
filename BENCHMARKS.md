@@ -1,6 +1,6 @@
 # Benchmarks
 
-All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`).
+All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`). Everything outside [v2 on Linux](#v2-on-linux-unreleased) describes v0.1.0.
 
 ![Visual comparison of rembg CPU, brmbg cutouts, studio bokeh plus color decontamination, and 10x amplified alpha error](bench/results/showcase_contact_sheet.png)
 
@@ -100,6 +100,59 @@ Comparing v1 (8x8 block diff + bilateral refine) vs v2 (4x4 sub-block peak diff 
 | Scene cut at frame 150 | Keyframe (`IoU = 1.00000`) | Keyframe (`IoU = 1.00000`) |
 
 v2 keeps the default quality-oriented thresholds (`--motion-thresh 0.045 --edge-thresh 0.065 --cut-thresh 0.15 --keyframe-interval 15`). Raise `--cut-thresh` for a higher skip ratio when speed matters more than worst-case fast-motion IoU.
+
+## v2 on Linux (unreleased)
+
+Measured on 2026-12-30 on the Radeon 890M, one run per figure. The Metal port of the v2 GPU code has not been compiled or run. Raw log: [bench/results/rmbg_blood_linux_v2.jsonl](bench/results/rmbg_blood_linux_v2.jsonl).
+
+v0.1.0 was rerun the same evening for the speed comparison. Both versions were faster than in the tables above; the cause was not investigated.
+
+| 300-frame 1080p clip, no encode | v0.1.0 | v2 |
+| --- | ---: | ---: |
+| Full | 6.88 FPS | 6.82 FPS |
+| `--delta-skip` | 9.96 FPS | 10.79 FPS |
+| Keyframes / skipped | 196 / 104 | 163 / 137 |
+
+The v2 binary is 1,759,728 bytes (v0.1.0: 1,210,864). Cold start was 175-192 ms and the single-photo median 144-150 ms. Peak RSS for the full bench run was 170 MiB. PNG cutouts of the five photos are byte-identical to v0.1.0 when no v2 options are used.
+
+### Delta-skip quality
+
+IoU of each `--delta-skip` mask against the same version's full-inference mask, from `bench/temporal_quality.py`. The thresholds were tuned on the bench clip and on synthetic clips made from the bench photos. The other two clips were not used for tuning: 120 frames each at 1280x720, from 20 s into [Geese at Horse Pond](https://commons.wikimedia.org/wiki/File:Geese_at_Horse_Pond,_Park_Road,_Little_Easton,_Essex,_England_02.webm) and 1 s into [Man Interacts With Ted Jonsson Sculpture](https://commons.wikimedia.org/wiki/File:Man_Interacts_With_Ted_Jonsson_Sculpture_On_Lea_Hill_Campus.ogv).
+
+| Clip | Version | Mean IoU | 5th percentile | Min | Keyframes / skipped |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Bench clip | v0.1.0 (from the table above) | 0.959 | 0.770 | 0.111 | 196 / 104 |
+| Bench clip | v2 | 0.983 | 0.941 | 0.640 | 163 / 137 |
+| Geese | v0.1.0 | 0.906 | 0.256 | 0.216 | 10 / 110 |
+| Geese | v2 | 0.992 | 0.980 | 0.972 | 56 / 64 |
+| Sculpture (dark) | v0.1.0 | 0.885 | 0.490 | 0.022 | 54 / 66 |
+| Sculpture (dark) | v2 | 0.977 | 0.795 | 0.564 | 100 / 20 |
+
+v2 is more accurate on all three and slower than v0.1.0 on the last two, because it uses more keyframes there. On the dark clip it is only slightly faster than full mode. On the bench clip, the frames that still score low are ones where the full-inference mask itself changes sharply between neighboring frames.
+
+`--smooth` cut mask flicker on the bench clip from 14.4% to 3.0% of still edge pixels jumping by more than 32 levels between frames (full mode, measured before the v2 branches were merged).
+
+### Video formats
+
+The 10 s 1080p bench clip with a transparent background:
+
+| Codec | Bytes | Encoder speed alone |
+| --- | ---: | ---: |
+| `qtrle` | 1,337,219,819 | 50 FPS |
+| ProRes 4444 | 451,719,438 | 35 FPS |
+| VP9 with alpha | 6,625,378 | 49 FPS |
+
+### Edge refinement
+
+`bench/edge_quality.py` runs the Vulkan kernels on synthetic mattes with known alpha (12 scenes, 4096x3072). Values are mean absolute error in the edge band, in 8-bit levels.
+
+| Blur added to the 1024x1024 mask | Default | `--refine-edges` |
+| --- | ---: | ---: |
+| None | 27.05 | 12.83 |
+| Sigma 1 | 47.61 | 26.47 |
+| Sigma 2 | 62.47 | 44.39 |
+
+Real photos gain less. Window frames in `04_busy_street.jpg` and earrings in `01_portrait_hair.jpg` get sharper, the hairline in `01_portrait_hair.jpg` does not visibly change, and the bird and post in `05_highres_4k.jpg` get a jagged fringe. The added GPU time was 0.7-4.2 ms per photo, within run-to-run noise, plus 40 MiB of GPU memory.
 
 ## Checks and zero-network proof
 
