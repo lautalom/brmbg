@@ -191,6 +191,69 @@ ffmpeg -loglevel error -y -loop 1 -i frame.png -frames:v 2 -pix_fmt yuv420p clip
 check "video rejects product options" fails_with "not video" run --in clip.mp4 --out v.mov --trim
 check "video rejects --out -" fails_with "not video" run --in clip.mp4 --out -
 
+# JPEG.
+is_jpg() { [[ "$(head -c 3 "$1" | od -An -tx1 | tr -d ' \n')" == ffd8ff ]]; }
+below() { awk -v v="$(rmse "$1" "$2")" -v m="$3" 'BEGIN { print "rmse=" v; exit !(v < m) }'; }
+white() { run --in up.jpg --bg '#ffffff' "$@"; }
+jpeg_matches() {
+    white --out w.png && white --out w.jpg && is_jpg w.jpg && [ "$(dims w.jpg)" = "$size" ] && below w.jpg w.png 0.01
+}
+check "jpeg: output decodes close to the PNG of the same run" jpeg_matches
+jpeg_probe() {
+    [ "$(ffprobe -v error -select_streams v -show_entries stream=codec_name,pix_fmt,width,height -of csv=p=0 w.jpg)" = "mjpeg,${size%x*},${size#*x},yuvj444p" ] &&
+        ffmpeg -v error -i w.jpg -f null -
+}
+check "jpeg: ffprobe reads it as 4:4:4" jpeg_probe
+jpeg_names() { white --out W2.JPEG && cmp w.jpg W2.JPEG && white --out w3.jpg --format jpeg && cmp w.jpg w3.jpg; }
+check "jpeg: .JPEG and --format jpeg" jpeg_names
+jpeg_pipe() { white --out - --format jpg <up.jpg >pipe.jpg && cmp pipe.jpg w.jpg; }
+check "jpeg: --format jpg to stdout" jpeg_pipe
+jpeg_quality() {
+    white --out q50.jpg --quality 50 && white --out q92.jpg --quality 92 && cmp q92.jpg w.jpg &&
+        [ "$(stat -c %s q50.jpg 2>/dev/null || stat -f %z q50.jpg)" -lt "$(stat -c %s w.jpg 2>/dev/null || stat -f %z w.jpg)" ]
+}
+check "jpeg: --quality, default 92" jpeg_quality
+# Soft edges: the composite must be straight alpha over the background, then survive JPEG.
+soft_edges() {
+    run --in up.jpg --out cut.png && run --in up.jpg --bg '#0040ff' --out blue.png && run --in up.jpg --bg '#0040ff' --out blue.jpg || return 1
+    magick -size "$size" xc:'#0040ff' cut.png -compose over -composite -depth 8 over.png
+    below over.png blue.png 0.004 && below blue.jpg blue.png 0.012
+}
+check "jpeg: soft edges are blended straight over --bg" soft_edges
+jpeg_product() { run --in up.jpg --canvas 400x400 --pad 40 --shadow --bg '#ffffff' --out p.png && run --in up.jpg --canvas 400x400 --pad 40 --shadow --bg '#ffffff' --out p.jpg && below p.jpg p.png 0.01; }
+check "jpeg: product canvas with shadow" jpeg_product
+jpeg_batch() {
+    run --in in --out jb --format jpg --bg '#ffffff' --raw-alpha-dir jm || return 1
+    [ "$(ls jb | tr '\n' ' ')" = "a_jpg.jpg a_png.jpg b.jpg " ] && [ "$(ls jm | tr '\n' ' ')" = "a_jpg.png a_png.png b.png " ] && is_jpg jb/b.jpg
+}
+check "jpeg: batch names and collisions" jpeg_batch
+jpeg_over_input() { fails_with "overwrite an input" run --in same_dir --out same_dir --format jpg --bg '#ffffff' && [ "$before" = "$(sums)" ]; }
+check "jpeg: batch over its own inputs is refused" jpeg_over_input
+# A missing model proves the refusal happens before any work.
+early() { fails_with "add --bg" "$BIN" --model "$work/none.rmbg" "$@"; }
+check "jpeg: transparent --out is refused up front" early --in up.jpg --out t.jpg
+jpeg_batch_transparent() {
+    early --in in --out jt --format jpg && [ "$(grep -c 'brmbg error' check.log)" = 1 ] && [ ! -e jt ] && [ ! -e t.jpg ]
+}
+check "jpeg: transparent batch is one error and writes nothing" jpeg_batch_transparent
+check "jpeg: --format contradicting --out" fails_with "contradicts" white --out x.png --format jpg
+check "jpeg: --quality without JPEG" fails_with "JPEG output only" white --out x.png --quality 80
+check "jpeg: --quality out of range" fails_with "1..=100" white --out x.jpg --quality 101
+check "jpeg: --raw-alpha .jpg is refused" fails_with "lossless mask" run --in up.jpg --out x.png --raw-alpha m.jpg
+for ext in bmp tiff; do
+    unknown_ext() { fails_with "unknown extension" white --out "x.$ext" && [ ! -e "x.$ext" ]; }
+    check "output: .$ext is refused" unknown_ext
+done
+no_ext() { run --in up.jpg --out plain && cmp plain up.png; }
+check "output: no extension is PNG" no_ext
+jpeg_limit() {
+    magick -size 65536x8 xc:gray long.png
+    fails_with "too large for JPEG" run --in long.png --out long.jpg --bg '#ffffff' && [ ! -e long.jpg ]
+}
+check "jpeg: over 65535 px is a clear error" jpeg_limit
+check "video rejects --quality" fails_with "not video" run --in clip.mp4 --out v.mov --quality 90
+check "bench rejects --quality" fails_with "--bench does not take" run --bench --quality 90
+
 # Pipes.
 piped() {
     run --in - --out - <up.jpg >pipe.png 2>pipe.err && cmp pipe.png up.png && grep -q ' -> - ' pipe.err

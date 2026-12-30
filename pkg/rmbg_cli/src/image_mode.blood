@@ -82,7 +82,13 @@ priv fn read_input(in_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } 
     }
 }
 
-priv fn encode_image(rgba: [u8], w: u32, h: u32, format: str) -> Vec<u8> fails { CliError } {
+priv fn encode_image(rgba: [u8], w: u32, h: u32, format: str, quality: u32) -> Vec<u8> fails { CliError } {
+    if (format == "jpg") {
+        return try { rmbg.core.encode_jpeg_rgba(rgba, w, h, quality)? } catch {
+            rmbg.core.ImageError.PixelLimit { .. } => fail CliError { message: "${w}x${h} is too large for JPEG (65535 px per side); use PNG" }
+            e => fail CliError { message: "jpeg encode failed: $e" }
+        }
+    }
     if (format == "webp") {
         return try { rmbg.core.encode_webp_rgba(rgba, w, h)? } catch {
             rmbg.core.ImageError.PixelLimit { .. } => fail CliError { message: "${w}x${h} is too large for WebP (16384 px per side); use PNG" }
@@ -184,12 +190,12 @@ priv fn process_image_file(
 
     let compose_ms = (std.perf.now_ns() - tc0).to_f64() / 1000000.0
     let te0 = std.perf.now_ns()
-    let encoded = encode_image(out_rgba.view_of(), out_w, out_h, output_format(cfg.format, out_path))?
+    let encoded = encode_image(out_rgba.view_of(), out_w, out_h, output_format(cfg.format, out_path), parse_quality(cfg)?)?
     write_output(out_path, encoded)?
     if (want_alpha) {
         let afmt = output_format("", raw_alpha_path)
         let apng = if (afmt == "webp") {
-            encode_image(rmbg.core.gray_to_rgba(out_alpha.view_of()).view_of(), img.w, img.h, afmt)?
+            encode_image(rmbg.core.gray_to_rgba(out_alpha.view_of()).view_of(), img.w, img.h, afmt, 0)?
         } else {
             try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
                 e => fail CliError { message: "alpha png encode failed: $e" }
