@@ -225,3 +225,16 @@ test "parse_args --refine-edges is off by default" {
     let args: Vec<str> = ["--refine-edges"]
     assert parse_args(args)?.refine_edges
 }
+
+test "parse_args --zoom and --region" {
+    try {
+        let off = parse_args([])?
+        assert !off.zoom
+        assert off.region_arg.is_empty()
+        let on = parse_args(["--zoom", "--region", "-5,0,10,20"])?
+        assert on.zoom
+        assert on.region_arg == "-5,0,10,20"
+    } catch {
+        e => assert false
+    }
+}

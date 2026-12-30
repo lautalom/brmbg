@@ -201,6 +201,73 @@ check "pipe: --format webp" piped_webp
 check "pipe: batch refuses --out -" fails_with "directory of inputs" run --in in --out -
 check "pipe: garbage on stdin fails cleanly" fails_with "failed to decode" run --in - --out x.png <broken/b.jpg
 
+# Zoom and region. A small subject on a large plain frame is what --zoom is for.
+magick -size 2000x1400 xc:'#808890' plain.png
+magick up.png -resize 260x small.png
+magick plain.png small.png -geometry +300+500 -composite one.png
+magick plain.png small.png -geometry +300+500 -composite small.png -geometry +640+500 -composite pair.png
+magick plain.png small.png -geometry +0+0 -composite corner.png
+opaque_in() { magick "$1" -crop "$2" +repage -alpha extract -format '%[fx:mean]' info:; }
+above() { awk -v v="$1" -v t="$2" 'BEGIN { exit !(v > t) }'; }
+same_as_plain_run() {
+    run --in "$1" --out p.png --raw-alpha pa.png "${@:2}" >/dev/null && run --in "$1" --out z.png --raw-alpha za.png --zoom --stats "${@:2}" 2>z.err >/dev/null &&
+        grep -q 'stats zoom: skipped' z.err && cmp p.png z.png && cmp pa.png za.png
+}
+check "zoom: a large subject is byte-identical to no --zoom" same_as_plain_run up.jpg
+check "zoom: skipped run with --feather is byte-identical" same_as_plain_run up.jpg --feather 3
+check "zoom: skipped run with --bg blur and --decontaminate is byte-identical" same_as_plain_run up.jpg --bg blur:6 --decontaminate
+check "zoom: empty mask is byte-identical" same_as_plain_run white.png
+zoomed() { run --in one.png --out zo.png --zoom --stats 2>z.err && grep -q 'stats zoom: applied' z.err && run --in one.png --out zp.png && ! cmp -s zo.png zp.png && above "$(opaque_in zo.png 260x180+300+500)" 0.2; }
+check "zoom: a small subject gets a second pass" zoomed
+outside() { [ "$(magick zo.png -alpha extract -region 700x500+1200+0 -format '%[fx:maxima]' -crop 700x500+1200+0 info:)" = 0 ]; }
+check "zoom: nothing far from the subject" outside
+pair() { run --in pair.png --out two.png --zoom --stats 2>z.err && grep -q 'stats zoom: applied' z.err && above "$(opaque_in two.png 260x180+300+500)" 0.2 && above "$(opaque_in two.png 260x180+640+500)" 0.2; }
+check "zoom: two subjects both survive" pair
+corner() { run --in corner.png --out co.png --zoom --stats 2>z.err && grep -q 'stats zoom: applied, crop [0-9x]*+0+' z.err && above "$(opaque_in co.png 260x180+0+0)" 0.2; }
+check "zoom: subject in a corner" corner
+zoom_all() {
+    run --in one.png --zoom --feather 2 --decontaminate --refine-edges --bg blur:5 --raw-alpha m.png --out all.png && [ "$(dims all.png)" = 2000x1400 ] && [ "$(dims m.png)" = 2000x1400 ] &&
+        run --in one.png --zoom --trim --pad 4 --shadow --canvas 300x300 --bg '#ffffff' --out prod.png && [ "$(dims prod.png)" = 300x300 ] &&
+        run --in one.png --zoom --bg up.jpg --out bgi.webp && is_webp bgi.webp
+}
+check "zoom: works with the other options" zoom_all
+zoom_pipe() { run --in - --out - --zoom <one.png >zp.png 2>/dev/null && cmp zp.png zo.png; }
+check "zoom: stdin to stdout" zoom_pipe
+
+region_left() {
+    run --in pair.png --region 270,470,320,240 --out left.png && above "$(opaque_in left.png 260x180+300+500)" 0.2 &&
+        [ "$(magick left.png -alpha extract -region 320x240+270+470 -evaluate set 0 +region -format '%[fx:maxima]' info:)" = 0 ]
+}
+check "region: keeps the subject inside, clears everything outside" region_left
+region_feather() {
+    run --in pair.png --region 270,470,320,240 --feather 9 --raw-alpha rm.png --bg '#ff0000' --out rf.png && [[ "$(pixel rf.png 660 560)" == FF0000* ]] &&
+        [ "$(magick rm.png -region 320x240+270+470 -evaluate set 0 +region -format '%[fx:maxima]' info:)" = 0 ]
+}
+check "region: --feather does not spread past the rectangle" region_feather
+region_full() {
+    run --in up.jpg --region "0,0,${size%x*},${size#*x}" --out rw.png && cmp rw.png up.png
+}
+check "region: the whole image is byte-identical to no --region" region_full
+region_clip() { run --in pair.png --region -100,-100,690,810 --out rc.png 2>rc.err && grep -q 'clipped to 0,0,590,710' rc.err && above "$(opaque_in rc.png 260x180+300+500)" 0.2; }
+check "region: a partly outside rectangle is clipped with a warning" region_clip
+region_exif() {
+    run --in up.jpg --region 10,20,300,200 --out ru.png && run --in exif/o6.jpg --region 10,20,300,200 --out ro.png && close ru.png ro.png
+}
+check "region: coordinates are of the upright image" region_exif
+check "region: outside the image" fails_with "is outside" run --in up.jpg --region 9000,0,10,10 --out x.png
+check "region: empty rectangle" fails_with "is empty" run --in up.jpg --region 0,0,0,10 --out x.png
+check "region: malformed" fails_with "expected X,Y,W,H" run --in up.jpg --region 1,2,3 --out x.png
+check "region: with --zoom is refused" fails_with "cannot be combined" run --in up.jpg --region 0,0,9,9 --zoom --out x.png
+region_batch() {
+    mkdir rb && cp pair.png rb/a.png && cp up.jpg rb/b.jpg || return 1
+    run --in rb --region 640,470,320,240 --out rb_out >rb.txt 2>rb.err
+    [ $? = 1 ] && [ -f rb_out/a.png ] && [ ! -e rb_out/b.png ] && grep -q 'outside.*b.jpg' rb.err && grep -q '1 succeeded, 1 failed' rb.txt
+}
+check "region: in a batch a rectangle that misses one file fails only that file" region_batch
+check "video rejects --zoom" fails_with "not video" run --in clip.mp4 --out v.mov --zoom
+check "video rejects --region" fails_with "not video" run --in clip.mp4 --out v.mov --region 0,0,9,9
+check "bench rejects --zoom" fails_with "not video or --bench" run --bench --bench-dir bdir --zoom
+
 # Model lookup, with every source controlled.
 mkdir -p exe xdg/brmbg home/.local/share/brmbg
 cp "$BIN" exe/brmbg

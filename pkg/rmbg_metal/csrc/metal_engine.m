@@ -2261,6 +2261,9 @@ int32_t rmbg_metal_infer(
         if (out_alpha_cap == 0) out_alpha = NULL;
         else if (out_alpha && out_alpha_cap < pix_count) return -21;
 
+        uint32_t supplied = (effect_flags & RMBG_EFFECT_SUPPLIED_MASK) != 0u ? 1u : 0u;
+        if (supplied && !out_alpha) return -24;
+
         id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
         if (!sbuf) return -2;
         memcpy([sbuf contents], src_pixels, src_bytes);
@@ -2278,14 +2281,15 @@ int32_t rmbg_metal_infer(
         id<MTLBuffer> out_r = ensure_shared_buf(eng->device, &eng->out_rgba_buf, &eng->out_rgba_cap, out_rgba ? rgba_bytes : 16);
         uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
         uint32_t smooth = eng->smooth_cut > 0.0f ? 1u : 0u;
-        uint32_t temporal = (save_as_keyframe != 0u || smooth != 0u) ? 1u : 0u;
+        uint32_t temporal = (!supplied && (save_as_keyframe != 0u || smooth != 0u)) ? 1u : 0u;
         id<MTLBuffer> out_a = ensure_shared_buf(eng->device, &eng->out_alpha_buf, &eng->out_alpha_cap,
                                                 (out_alpha || feather_radius > 0u || do_decon != 0u || temporal != 0u) ? pix_count : 16);
         id<MTLBuffer> tmp_a = (feather_radius > 0)
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
         if (!out_r || !out_a || !tmp_a) return -4;
-        uint32_t do_refine = (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u ? 1u : 0u;
+        if (supplied) memcpy([out_a contents], out_alpha, pix_count);
+        uint32_t do_refine = (!supplied && (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u) ? 1u : 0u;
         id<MTLBuffer> rbuf = nil;
         if (do_refine) {
             size_t refine_bytes = (size_t)eng->header.input_w * (size_t)eng->header.input_h * 40u;
@@ -2327,20 +2331,22 @@ int32_t rmbg_metal_infer(
         size_t ltmp_bytes = (size_t)src_h * (size_t)pp.dst_w * 8u;
         id<MTLBuffer> ltmp = ensure_private_buf(eng->device, &eng->lanczos_tmp_buf, &eng->lanczos_tmp_cap, ltmp_bytes);
         if (!ltmp) { [enc endEncoding]; return -22; }
-        [enc setComputePipelineState:eng->pso_lanczos_h];
-        [enc setBuffer:sbuf offset:0 atIndex:0];
-        [enc setBuffer:ltmp offset:0 atIndex:1];
-        [enc setBytes:&pp length:sizeof(pp) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(pp.dst_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:eng->pso_lanczos_v];
-        [enc setBuffer:ltmp offset:0 atIndex:0];
-        [enc setBuffer:eng->slot_bufs[0] offset:0 atIndex:1];
-        [enc setBytes:&pp length:sizeof(pp) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(pp.dst_w, pp.dst_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        if (!supplied) {
+            [enc setComputePipelineState:eng->pso_lanczos_h];
+            [enc setBuffer:sbuf offset:0 atIndex:0];
+            [enc setBuffer:ltmp offset:0 atIndex:1];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(pp.dst_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_lanczos_v];
+            [enc setBuffer:ltmp offset:0 atIndex:0];
+            [enc setBuffer:eng->slot_bufs[0] offset:0 atIndex:1];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(pp.dst_w, pp.dst_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        }
 
         // 2. Run all graph ops in single encoder with buffer memory barriers
-        for (uint32_t i = 0; i < eng->header.op_count; i++) {
+        for (uint32_t i = 0; i < (supplied ? 0u : eng->header.op_count); i++) {
             const RmbgOpDesc *op = &eng->ops[i];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -2491,7 +2497,7 @@ int32_t rmbg_metal_infer(
         }
 
         // 4. Stretch + upsample + composite
-        uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
+        uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u || supplied) ? 1u : 0u;
         uint32_t need_alpha = (out_alpha != NULL || need_post_comp != 0u || save_as_keyframe != 0u) ? 1u : 0u;
         uint32_t need_rgba_now = (out_rgba != NULL && need_post_comp == 0u) ? 1u : 0u;
         CompositeParams cmp;
@@ -2554,7 +2560,7 @@ int32_t rmbg_metal_infer(
         [enc setBuffer:out_r offset:0 atIndex:4];
         [enc setBuffer:out_a offset:0 atIndex:5];
         [enc setBytes:&cmp length:sizeof(cmp) atIndex:6];
-        [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        if (!supplied) [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 
         // Before feathering, so warped and smoothed frames are not feathered twice.
         if (temporal) {

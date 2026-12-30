@@ -7,6 +7,7 @@ pub const BG_BLUR_SOURCE: u32 = 3u32
 
 pub const EFFECT_DECONTAMINATE: u32 = 1u32
 pub const EFFECT_REFINE_EDGES: u32 = 2u32
+pub const EFFECT_SUPPLIED_MASK: u32 = 4u32
 
 extern service MetalShim {
     fn smoke_test(@ptr mut out_buf: [u8], out_cap: u64, @ptr mut out_sum: [f32]) -> i32 = "rmbg_metal_smoke_test"
@@ -235,6 +236,35 @@ pub fn infer(
     if (rc != 0) {
         let msg = engine_last_error(engine.handle)
         fail MetalError { code: rc, message: if (msg.is_empty()) { "metal infer failed" } else { msg } }
+    }
+    gpu_ms[0]
+}
+
+// Composites with a caller's matte instead of running the model. `mask` is read as the matte
+// and overwritten with the final one (feathered).
+pub fn composite(
+    engine: view MetalEngine,
+    src_pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_ch: u32,
+    bg_rgba: Option<[u8]>,
+    options: InferOptions,
+    mut out_rgba: Vec<u8>,
+    mut mask: Vec<u8>,
+) -> f32 needs { MetalShim } fails { MetalError } {
+    let gpu_ms = Vec.filled<f32>(1, 0.0)
+    let flags = effect_flags(options) | EFFECT_SUPPLIED_MASK
+    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
+    let a_cap = mask.len()
+    let rc = MetalShim.infer(
+        engine.handle, src_pixels, src_w, src_h, src_ch,
+        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
+        options.feather_radius, flags, 0u32, mut out_rgba, r_cap, mut mask, a_cap, mut gpu_ms,
+    )
+    if (rc != 0) {
+        let msg = engine_last_error(engine.handle)
+        fail MetalError { code: rc, message: if (msg.is_empty()) { "metal composite failed" } else { msg } }
     }
     gpu_ms[0]
 }

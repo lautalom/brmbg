@@ -32,6 +32,8 @@ struct Config {
     refine_edges: bool
     smooth: bool
     uncertain_thresh: f32
+    zoom: bool
+    region_arg: str
 }
 
 priv fn default_config() -> Config {
@@ -67,6 +69,8 @@ priv fn default_config() -> Config {
         refine_edges: false
         smooth: false
         uncertain_thresh: 0.25
+        zoom: false
+        region_arg: ""
     }
 }
 
@@ -197,6 +201,12 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --uncertain-thresh" } }
             cfg.uncertain_thresh = parse_f32_flag(args[i], "--uncertain-thresh")?
+        } else if (a == "--zoom") {
+            cfg.zoom = true
+        } else if (a == "--region") {
+            i += 1
+            if (i >= args.len() || args[i].is_empty()) { fail CliError { message: "missing value for --region" } }
+            cfg.region_arg = args[i].clone()
         } else {
             fail CliError { message: "unknown argument: $a" }
         }
