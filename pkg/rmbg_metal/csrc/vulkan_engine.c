@@ -158,6 +158,18 @@ typedef struct {
     uint32_t src_w, src_h, src_ch;
     uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha;
 } PcRefine;
+typedef struct {
+    uint64_t prob, mm, src, low;
+    uint32_t prob_w, prob_h, src_w, src_h, src_ch, stretch;
+    float max_px_inv;
+} PcRefineDown;
+typedef struct { uint64_t in0, out0; uint32_t w, h; } PcRefineStep;
+typedef struct { uint64_t low, q, ab; uint32_t w, h; } PcRefineFit;
+typedef struct {
+    PcComposite base;
+    uint64_t ab, gate;
+    float max_px_inv;
+} PcCompositeRefine;
 
 _Static_assert(sizeof(PcSmoke) <= PUSH_BYTES, "PcSmoke");
 _Static_assert(sizeof(PcPreprocess) <= PUSH_BYTES, "PcPreprocess");
@@ -172,6 +184,10 @@ _Static_assert(sizeof(PcFeather) <= PUSH_BYTES, "PcFeather");
 _Static_assert(sizeof(PcApplyComp) <= PUSH_BYTES, "PcApplyComp");
 _Static_assert(sizeof(PcThumb) <= PUSH_BYTES, "PcThumb");
 _Static_assert(sizeof(PcRefine) <= PUSH_BYTES, "PcRefine");
+_Static_assert(sizeof(PcRefineDown) <= PUSH_BYTES, "PcRefineDown");
+_Static_assert(sizeof(PcRefineStep) <= PUSH_BYTES, "PcRefineStep");
+_Static_assert(sizeof(PcRefineFit) <= PUSH_BYTES, "PcRefineFit");
+_Static_assert(sizeof(PcCompositeRefine) <= PUSH_BYTES, "PcCompositeRefine");
 
 // Embedded SPIR-V modules
 #define SPV_DECL(name) \
@@ -259,6 +275,21 @@ static const uint32_t CODE_temporal_frame_diff[] = {
 static const uint32_t CODE_temporal_edge_refine[] = {
 #include "spirv/temporal_edge_refine.inc"
 };
+static const uint32_t CODE_refine_down[] = {
+#include "spirv/refine_down.inc"
+};
+static const uint32_t CODE_refine_color[] = {
+#include "spirv/refine_color.inc"
+};
+static const uint32_t CODE_refine_fit[] = {
+#include "spirv/refine_fit.inc"
+};
+static const uint32_t CODE_refine_mean[] = {
+#include "spirv/refine_mean.inc"
+};
+static const uint32_t CODE_stretch_composite_refine[] = {
+#include "spirv/stretch_composite_refine.inc"
+};
 
 enum PipeId {
     P_FP16_ADD = 0,
@@ -284,6 +315,11 @@ enum PipeId {
     P_BUILD_THUMB,
     P_FRAME_DIFF,
     P_EDGE_REFINE,
+    P_REFINE_DOWN,
+    P_REFINE_COLOR,
+    P_REFINE_FIT,
+    P_REFINE_MEAN,
+    P_COMPOSITE_REFINE,
     P_COUNT
 };
 
@@ -318,6 +354,11 @@ static const KernelSpec BASE_KERNELS[P_COUNT] = {
     KSPEC(temporal_build_thumb),
     KSPEC(temporal_frame_diff),
     KSPEC(temporal_edge_refine),
+    KSPEC(refine_down),
+    KSPEC(refine_color),
+    KSPEC(refine_fit),
+    KSPEC(refine_mean),
+    KSPEC(stretch_composite_refine),
 };
 
 #define VK_FUNCS(F) \
@@ -421,6 +462,7 @@ struct RmbgMetalEngine {
     VkBuf out_alpha_host;
     VkBuf tmp_alpha_dev;
     VkBuf lanczos_tmp_dev;
+    VkBuf refine_dev;
     VkBuf blur_tmp_dev;
     VkBuf blur_dst_dev;
 
@@ -673,6 +715,7 @@ static void destroy_vk(struct RmbgMetalEngine *e) {
         free_buf(e, &e->out_alpha_host);
         free_buf(e, &e->tmp_alpha_dev);
         free_buf(e, &e->lanczos_tmp_dev);
+        free_buf(e, &e->refine_dev);
         free_buf(e, &e->blur_tmp_dev);
         free_buf(e, &e->blur_dst_dev);
         free_buf(e, &e->key_thumb_dev);
@@ -1364,6 +1407,37 @@ int32_t rmbg_metal_last_error(uint64_t handle, uint8_t *out_buf, size_t out_cap)
     return (int32_t)len;
 }
 
+// Records the low-res edge refinement. Leaves the filtered coefficients at refine_dev offset 0
+// and the gate after them. refine_dev must hold 40 bytes per prob pixel.
+static void record_refine(
+    struct RmbgMetalEngine *e, uint64_t prob_addr, uint32_t prob_w, uint32_t prob_h,
+    uint32_t src_w, uint32_t src_h, uint32_t src_ch, float max_px_inv, uint32_t stretch,
+    uint64_t *out_ab, uint64_t *out_gate
+) {
+    uint64_t n = (uint64_t)prob_w * prob_h;
+    uint64_t low = e->refine_dev.addr, q = low + n * 16u, ab = q + n * 8u;
+    uint32_t gx = div_up(prob_w, 16u), gy = div_up(prob_h, 16u);
+
+    PcRefineDown dp = {
+        .prob = prob_addr, .mm = e->minmax_buf.addr, .src = e->src_dev.addr, .low = low,
+        .prob_w = prob_w, .prob_h = prob_h, .src_w = src_w, .src_h = src_h, .src_ch = src_ch,
+        .stretch = stretch, .max_px_inv = max_px_inv,
+    };
+    barrier_compute(e);
+    dispatch(e, P_REFINE_DOWN, &dp, sizeof(dp), gx, gy, 1u);
+    PcRefineStep cp = { low, q, prob_w, prob_h };
+    barrier_compute(e);
+    dispatch(e, P_REFINE_COLOR, &cp, sizeof(cp), gx, gy, 1u);
+    PcRefineFit fp = { low, q, ab, prob_w, prob_h };
+    barrier_compute(e);
+    dispatch(e, P_REFINE_FIT, &fp, sizeof(fp), gx, gy, 1u);
+    PcRefineStep mp = { ab, low, prob_w, prob_h };
+    barrier_compute(e);
+    dispatch(e, P_REFINE_MEAN, &mp, sizeof(mp), gx, gy, 1u);
+    *out_ab = low;
+    *out_gate = q;
+}
+
 int32_t rmbg_metal_infer(
     uint64_t handle,
     const uint8_t *src_pixels,
@@ -1405,6 +1479,7 @@ int32_t rmbg_metal_infer(
         ? ((size_t)bg_w * (size_t)bg_h * 4u)
         : 0u;
     size_t ltmp_bytes = (size_t)src_h * (size_t)e->header.input_w * 8u;
+    uint32_t do_refine = (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u ? 1u : 0u;
 
     if (!ensure_host_buf(e, &e->src_host, src_bytes) ||
         !ensure_dev_buf(e, &e->src_dev, src_bytes) ||
@@ -1419,6 +1494,10 @@ int32_t rmbg_metal_infer(
         return -2;
     }
     if (feather_radius > 0u && !ensure_dev_buf(e, &e->tmp_alpha_dev, pix_count)) return -3;
+    if (do_refine && !ensure_dev_buf(e, &e->refine_dev, (uint64_t)e->header.input_w * e->header.input_h * 40u)) {
+        set_err(e->last_err, sizeof(e->last_err), "failed allocating edge refinement buffer");
+        return -2;
+    }
     if (bg_mode == RMBG_BG_BLUR_SOURCE && out_rgba != NULL) {
         if (!ensure_dev_buf(e, &e->blur_tmp_dev, rgba_bytes) ||
             !ensure_dev_buf(e, &e->blur_dst_dev, rgba_bytes)) {
@@ -1571,6 +1650,11 @@ int32_t rmbg_metal_infer(
     }
 
     // 4. Stretch + composite
+    uint64_t refine_ab = 0, refine_gate = 0;
+    if (do_refine) {
+        record_refine(e, e->slot_bufs[e->final_slot].addr, e->header.input_w, e->header.input_h,
+                      src_w, src_h, src_ch, max_px_inv, 1u, &refine_ab, &refine_gate);
+    }
     barrier_compute(e);
     PcComposite cmp = {
         .prob = e->slot_bufs[e->final_slot].addr,
@@ -1585,7 +1669,12 @@ int32_t rmbg_metal_infer(
         .bg_w = eff_bg_w, .bg_h = eff_bg_h,
         .write_rgba = need_rgba_now, .write_alpha = need_alpha, .stretch = 1u,
     };
-    dispatch(e, P_COMPOSITE, &cmp, sizeof(cmp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
+    if (do_refine) {
+        PcCompositeRefine rc = { cmp, refine_ab, refine_gate, max_px_inv };
+        dispatch(e, P_COMPOSITE_REFINE, &rc, sizeof(rc), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
+    } else {
+        dispatch(e, P_COMPOSITE, &cmp, sizeof(cmp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
+    }
 
     if (feather_radius > 0u) {
         PcFeather fp = { e->out_alpha_dev.addr, e->tmp_alpha_dev.addr, src_w, src_h, feather_radius };

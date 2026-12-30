@@ -29,6 +29,7 @@ struct Config {
     shadow: bool
     shadow_opacity: str
     codec: str
+    refine_edges: bool
 }
 
 priv fn default_config() -> Config {
@@ -61,6 +62,7 @@ priv fn default_config() -> Config {
         shadow: false
         shadow_opacity: ""
         codec: "auto"
+        refine_edges: false
     }
 }
 
@@ -183,6 +185,8 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
                 fail CliError { message: "invalid --codec ${args[i]}: expected auto, prores, vp9, qtrle or h264" }
             }
             cfg.codec = codec
+        } else if (a == "--refine-edges") {
+            cfg.refine_edges = true
         } else {
             fail CliError { message: "unknown argument: $a" }
         }

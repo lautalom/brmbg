@@ -142,6 +142,7 @@ priv fn process_image_file(
         save_as_keyframe: false
         want_rgba: true
         want_alpha: need_alpha
+        refine_edges: cfg.refine_edges
     }
 
     let t0 = std.perf.now_ns()

@@ -205,3 +205,10 @@ test "parse_args validates --codec" {
     }
     assert rejected
 }
+
+test "parse_args --refine-edges is off by default" {
+    let none: Vec<str> = []
+    assert !parse_args(none)?.refine_edges
+    let args: Vec<str> = ["--refine-edges"]
+    assert parse_args(args)?.refine_edges
+}

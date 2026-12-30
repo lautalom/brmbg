@@ -61,7 +61,7 @@ priv fn run_bench(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgS
         let empty_a: Vec<u8> = []
         let wopts = rmbg.metal.InferOptions {
             bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0,
-            feather_radius: 0, decontaminate: false, save_as_keyframe: false,
+            feather_radius: 0, decontaminate: false, save_as_keyframe: false, refine_edges: cfg.refine_edges,
             want_rgba: false, want_alpha: false,
         }
         let tw = std.perf.now_ns()
@@ -88,7 +88,7 @@ priv fn run_bench(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgS
         let out_a: Vec<u8> = []
         let popts = rmbg.metal.InferOptions {
             bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0,
-            feather_radius: 0, decontaminate: false, save_as_keyframe: false,
+            feather_radius: 0, decontaminate: false, save_as_keyframe: false, refine_edges: cfg.refine_edges,
             want_rgba: true, want_alpha: false,
         }
         let ts = std.perf.now_ns()

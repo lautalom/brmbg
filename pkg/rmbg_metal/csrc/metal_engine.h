@@ -12,6 +12,7 @@ typedef struct RmbgMetalEngine RmbgMetalEngine;
 
 // Bit flags for rmbg_metal_infer / rmbg_metal_video_delta_refine `effect_flags`.
 #define RMBG_EFFECT_DECONTAMINATE (1u << 0)
+#define RMBG_EFFECT_REFINE_EDGES  (1u << 1)
 
 // Background modes for `bg_mode`.
 #define RMBG_BG_TRANSPARENT 0u

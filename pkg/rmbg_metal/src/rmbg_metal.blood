@@ -6,6 +6,7 @@ pub const BG_IMAGE_RGBA: u32 = 2u32
 pub const BG_BLUR_SOURCE: u32 = 3u32
 
 pub const EFFECT_DECONTAMINATE: u32 = 1u32
+pub const EFFECT_REFINE_EDGES: u32 = 2u32
 
 extern service MetalShim {
     fn smoke_test(@ptr mut out_buf: [u8], out_cap: u64, @ptr mut out_sum: [f32]) -> i32 = "rmbg_metal_smoke_test"
@@ -112,10 +113,17 @@ pub struct InferOptions {
     save_as_keyframe: bool
     want_rgba: bool
     want_alpha: bool
+    refine_edges: bool
 }
 
 pub linear struct MetalEngine {
     priv handle: u64
+}
+
+pub fn effect_flags(options: InferOptions) -> u32 {
+    let decon: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let refine: u32 = if (options.refine_edges) { EFFECT_REFINE_EDGES } else { 0 }
+    decon | refine
 }
 
 priv fn cstr_to_str(buf: [u8]) -> str {
@@ -214,7 +222,7 @@ pub fn infer(
 ) -> f32 needs { MetalShim } fails { MetalError } {
     let gpu_ms = Vec.filled<f32>(1, 0.0)
     let kf_flag: u32 = if (options.save_as_keyframe) { 1 } else { 0 }
-    let eff_flags: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let eff_flags = effect_flags(options)
     let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
     let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
     let rc = MetalShim.infer(
@@ -262,7 +270,7 @@ pub fn video_delta_refine(
     mut out_alpha: Vec<u8>,
 ) -> f32 needs { MetalShim } fails { MetalError } {
     let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let eff_flags: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let eff_flags = effect_flags(options)
     let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
     let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
     let rc = MetalShim.video_delta_refine(
