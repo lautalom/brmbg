@@ -112,6 +112,161 @@ priv fn write_output(out_path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.S
     }
 }
 
+priv fn parse_region_flag(val: str) -> rmbg.core.Region fails { CliError } {
+    try { rmbg.core.parse_region(val)? } catch {
+        rmbg.core.RegionError.Malformed => fail CliError { message: "invalid --region $val: expected X,Y,W,H in pixels" }
+        rmbg.core.RegionError.Empty => fail CliError { message: "--region $val is empty: W and H must be at least 1" }
+    }
+}
+
+// Rejects --zoom and --region combinations before the engine is opened.
+priv fn check_zoom_flags(cfg: Config) needs { std.sys.Fs } fails { CliError } {
+    if (!cfg.zoom && cfg.region_arg.is_empty()) { return }
+    if (!cfg.region_arg.is_empty()) {
+        let _ = parse_region_flag(cfg.region_arg)?
+        if (cfg.zoom) {
+            fail CliError { message: "--region and --zoom cannot be combined: --region already runs the model on the rectangle" }
+        }
+    }
+    if (cfg.bench || (cfg.in_path != "-" && !is_dir(cfg.in_path) && is_video_path(cfg.in_path))) {
+        fail CliError { message: "--zoom and --region apply to images, not video or --bench" }
+    }
+}
+
+// The model's matte for one part of the image, without feathering.
+priv fn crop_matte(
+    engine: view rmbg.metal.MetalEngine,
+    img: view rmbg.core.RgbaImage,
+    crop: rmbg.core.Box,
+    opts: rmbg.metal.InferOptions,
+    mut matte: Vec<u8>,
+) -> f32 needs { rmbg.metal.MetalShim } fails { CliError } {
+    let part = try { rmbg.core.crop_rgba(img.pixels.view_of(), img.w, img.h, crop)? } catch {
+        e => fail CliError { message: "failed to crop: $e" }
+    }
+    let alone = rmbg.metal.InferOptions {
+        bg_mode: rmbg.metal.BG_TRANSPARENT
+        bg_rgb_packed: 0
+        bg_w: 0
+        bg_h: 0
+        feather_radius: 0
+        decontaminate: false
+        save_as_keyframe: false
+        want_rgba: false
+        want_alpha: true
+        refine_edges: opts.refine_edges
+    }
+    let none = Vec.filled<u8>(0, 0)
+    try {
+        rmbg.metal.infer(engine, part.pixels, part.w, part.h, 4, .None, alone, mut none, mut matte)?
+    } catch {
+        e => fail CliError { message: "metal infer failed: $e" }
+    }
+}
+
+priv fn composite_matte(
+    engine: view rmbg.metal.MetalEngine,
+    img: view rmbg.core.RgbaImage,
+    bg_opt: Option<[u8]>,
+    opts: rmbg.metal.InferOptions,
+    mut out_rgba: Vec<u8>,
+    mut matte: Vec<u8>,
+) -> f32 needs { rmbg.metal.MetalShim } fails { CliError } {
+    try {
+        rmbg.metal.composite(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut matte)?
+    } catch {
+        e => fail CliError { message: "metal composite failed: $e" }
+    }
+}
+
+// --region: the model sees the rectangle and a little around it; only the rectangle is kept.
+priv fn infer_region(
+    engine: view rmbg.metal.MetalEngine,
+    cfg: Config,
+    in_path: str,
+    img: view rmbg.core.RgbaImage,
+    bg_opt: Option<[u8]>,
+    opts: rmbg.metal.InferOptions,
+    mut out_rgba: Vec<u8>,
+    mut out_alpha: Vec<u8>,
+) -> f32 needs { std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    let asked = parse_region_flag(cfg.region_arg)?
+    let Some(keep) = rmbg.core.clip_region(asked, img.w, img.h) else {
+        fail CliError { message: "--region ${cfg.region_arg} is outside $in_path (${img.w}x${img.h})" }
+    }
+    if (keep.x.to_i64() != asked.x || keep.y.to_i64() != asked.y || keep.w.to_i64() != asked.w || keep.h.to_i64() != asked.h) {
+        std.sys.Stdio.eprintln("brmbg warning: --region clipped to ${keep.x},${keep.y},${keep.w},${keep.h} for $in_path")
+    }
+    let crop = rmbg.core.context_crop(keep, img.w, img.h)
+    let part = Vec.filled<u8>(crop.w.to_u64() * crop.h.to_u64(), 0)
+    let gpu_ms = crop_matte(engine, img, crop, opts, mut part)?
+    let matte = rmbg.core.region_matte(img.w, img.h, crop, keep, part.view_of())
+    let last = opts
+    // Feathering spreads the matte past the rectangle, so it is cut back before compositing.
+    if (opts.feather_radius > 0) {
+        let spread = opts
+        spread.decontaminate = false
+        spread.want_rgba = false
+        let none = Vec.filled<u8>(0, 0)
+        gpu_ms += composite_matte(engine, img, .None, spread, mut none, mut matte)?
+        rmbg.core.clear_outside(mut matte, img.w, keep)
+        last.feather_radius = 0
+    }
+    gpu_ms += composite_matte(engine, img, bg_opt, last, mut out_rgba, mut matte)?
+    if (opts.want_alpha) { out_alpha = matte }
+    gpu_ms
+}
+
+// --zoom: a second pass on the subject's surroundings when it is small in the frame. When it
+// is not, or the second pass disagrees, the result is that of a run without --zoom.
+priv fn infer_zoom(
+    engine: view rmbg.metal.MetalEngine,
+    cfg: Config,
+    img: view rmbg.core.RgbaImage,
+    bg_opt: Option<[u8]>,
+    opts: rmbg.metal.InferOptions,
+    mut out_rgba: Vec<u8>,
+    mut out_alpha: Vec<u8>,
+) -> f32 needs { std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    // The subject is located on the unfeathered matte. Without --feather the first pass is
+    // already the finished result; with it, the matte is composited afterwards.
+    let direct = opts.feather_radius == 0
+    let first = opts
+    first.feather_radius = 0
+    first.want_rgba = direct
+    first.want_alpha = true
+    let full = Vec.filled<u8>(img.w.to_u64() * img.h.to_u64(), 0)
+    let gpu_ms = try {
+        rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, first, mut out_rgba, mut full)?
+    } catch {
+        e => fail CliError { message: "metal infer failed: $e" }
+    }
+
+    let note = "skipped, no subject"
+    let zoomed = false
+    if rmbg.core.subject_box(full.view_of(), img.w, img.h) is .Some(subject) {
+        note = "skipped, subject ${subject.w}x${subject.h} is large enough"
+        if rmbg.core.zoom_crop(subject, img.w, img.h) is .Some(crop) {
+            let part = Vec.filled<u8>(crop.w.to_u64() * crop.h.to_u64(), 0)
+            gpu_ms += crop_matte(engine, img, crop, opts, mut part)?
+            if (rmbg.core.zoom_agrees(full.view_of(), img.w, crop, part.view_of())) {
+                full = rmbg.core.blend_zoom(img.w, img.h, crop, subject, part.view_of())
+                zoomed = true
+                note = "applied"
+            } else {
+                note = "rejected, the second pass disagrees with the first"
+            }
+            note = "$note, crop ${crop.w}x${crop.h}+${crop.x}+${crop.y}"
+        }
+    }
+    if (cfg.stats) { std.sys.Stdio.eprintln("stats zoom: $note") }
+    if (zoomed || !direct) {
+        gpu_ms += composite_matte(engine, img, bg_opt, opts, mut out_rgba, mut full)?
+    }
+    if (opts.want_alpha) { out_alpha = full }
+    gpu_ms
+}
+
 priv fn process_image_file(
     engine: view rmbg.metal.MetalEngine,
     cfg: Config,
@@ -152,10 +307,16 @@ priv fn process_image_file(
     }
 
     let t0 = std.perf.now_ns()
-    let gpu_ms = try {
-        rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut out_alpha)?
-    } catch {
-        e => fail CliError { message: "metal infer failed on $in_path: $e" }
+    let gpu_ms = if (!cfg.region_arg.is_empty()) {
+        infer_region(engine, cfg, in_path, img, bg_opt, opts, mut out_rgba, mut out_alpha)?
+    } else if (cfg.zoom) {
+        infer_zoom(engine, cfg, img, bg_opt, opts, mut out_rgba, mut out_alpha)?
+    } else {
+        try {
+            rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut out_alpha)?
+        } catch {
+            e => fail CliError { message: "metal infer failed on $in_path: $e" }
+        }
     }
     let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
 

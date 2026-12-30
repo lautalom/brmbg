@@ -1601,10 +1601,13 @@ int32_t rmbg_metal_infer(
     if (out_alpha_cap == 0) out_alpha = NULL;
     else if (out_alpha && out_alpha_cap < pix_count) return -21;
 
+    uint32_t supplied = (effect_flags & RMBG_EFFECT_SUPPLIED_MASK) != 0u ? 1u : 0u;
+    if (supplied && !out_alpha) return -24;
+
     uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
     uint32_t smooth = e->smooth_cut > 0.0f ? 1u : 0u;
-    uint32_t temporal = (save_as_keyframe != 0u || smooth != 0u) ? 1u : 0u;
-    uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
+    uint32_t temporal = (!supplied && (save_as_keyframe != 0u || smooth != 0u)) ? 1u : 0u;
+    uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u || supplied) ? 1u : 0u;
     uint32_t need_alpha = (out_alpha != NULL || need_post_comp != 0u || save_as_keyframe != 0u) ? 1u : 0u;
     uint32_t need_rgba_now = (out_rgba != NULL && need_post_comp == 0u) ? 1u : 0u;
 
@@ -1612,7 +1615,7 @@ int32_t rmbg_metal_infer(
         ? ((size_t)bg_w * (size_t)bg_h * 4u)
         : 0u;
     size_t ltmp_bytes = (size_t)src_h * (size_t)e->header.input_w * 8u;
-    uint32_t do_refine = (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u ? 1u : 0u;
+    uint32_t do_refine = (!supplied && (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u) ? 1u : 0u;
 
     if (!ensure_host_buf(e, &e->src_host, src_bytes) ||
         !ensure_dev_buf(e, &e->src_dev, src_bytes) ||
@@ -1647,6 +1650,7 @@ int32_t rmbg_metal_infer(
 
     memcpy(e->src_host.mapped, src_pixels, src_bytes);
     if (bg_bytes > 0) memcpy(e->bg_host.mapped, bg_rgba, bg_bytes);
+    if (supplied) memcpy(e->out_alpha_host.mapped, out_alpha, pix_count);
 
     uint8_t max_px = 0;
     for (size_t i = 0; i < src_bytes; i++) {
@@ -1660,6 +1664,7 @@ int32_t rmbg_metal_infer(
     if (!begin_cmd(e, true)) return -6;
     copy_buf(e, &e->src_host, &e->src_dev, src_bytes);
     if (bg_bytes > 0) copy_buf(e, &e->bg_host, &e->bg_dev, bg_bytes);
+    if (supplied) copy_buf(e, &e->out_alpha_host, &e->out_alpha_dev, pix_count);
     barrier_xfer_to_compute(e);
 
     // 1. Separable Lanczos-3 preprocess
@@ -1672,14 +1677,16 @@ int32_t rmbg_metal_infer(
         .std0 = e->header.norm_std[0], .std1 = e->header.norm_std[1], .std2 = e->header.norm_std[2],
         .max_px_inv = max_px_inv,
     };
-    dispatch(e, P_LANCZOS_H, &pp, sizeof(pp), div_up(pp.dst_w, 16u), div_up(src_h, 16u), 1u);
-    barrier_compute(e);
-    pp.src = e->lanczos_tmp_dev.addr;
-    pp.dst = e->slot_bufs[0].addr;
-    dispatch(e, P_LANCZOS_V, &pp, sizeof(pp), div_up(pp.dst_w, 16u), div_up(pp.dst_h, 16u), 1u);
+    if (!supplied) {
+        dispatch(e, P_LANCZOS_H, &pp, sizeof(pp), div_up(pp.dst_w, 16u), div_up(src_h, 16u), 1u);
+        barrier_compute(e);
+        pp.src = e->lanczos_tmp_dev.addr;
+        pp.dst = e->slot_bufs[0].addr;
+        dispatch(e, P_LANCZOS_V, &pp, sizeof(pp), div_up(pp.dst_w, 16u), div_up(pp.dst_h, 16u), 1u);
+    }
 
     // 2. Graph ops
-    for (uint32_t i = 0; i < e->header.op_count; i++) {
+    for (uint32_t i = 0; i < (supplied ? 0u : e->header.op_count); i++) {
         const RmbgOpDesc *op = &e->ops[i];
         barrier_compute(e);
         if (op->op_type == OP_CONV2D) {
@@ -1806,7 +1813,7 @@ int32_t rmbg_metal_infer(
     if (do_refine) {
         PcCompositeRefine rc = { cmp, refine_ab, refine_gate, max_px_inv };
         dispatch(e, P_COMPOSITE_REFINE, &rc, sizeof(rc), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
-    } else {
+    } else if (!supplied) {
         dispatch(e, P_COMPOSITE, &cmp, sizeof(cmp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
     }
 
