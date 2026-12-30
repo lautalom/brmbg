@@ -26,6 +26,18 @@ test "parse_args handles studio flags and thresholds" {
     assert cfg.cut_thresh > 0.19 && cfg.cut_thresh < 0.21
 }
 
+test "parse_args temporal flags and defaults" {
+    let none: Vec<str> = []
+    let def = parse_args(none)?
+    assert !def.smooth
+    assert def.keyframe_interval == 8u64
+    assert def.cut_thresh > 0.059 && def.cut_thresh < 0.061
+    let args: Vec<str> = ["--smooth", "--uncertain-thresh", "0.4"]
+    let cfg = parse_args(args)?
+    assert cfg.smooth
+    assert cfg.uncertain_thresh > 0.39 && cfg.uncertain_thresh < 0.41
+}
+
 test "parse_args rejects missing flag value" {
     let args: Vec<str> = ["--model"]
     let rejected = try {
@@ -66,10 +78,11 @@ test "path helpers" {
     assert !is_image_name("clip.mp4")
     assert stem_of("01_portrait_hair.jpg") == "01_portrait_hair"
     assert stem_of("noext") == "noext"
-    assert pad3_u64(0u64) == "000"
-    assert pad3_u64(9u64) == "009"
-    assert pad3_u64(42u64) == "042"
-    assert pad3_u64(150u64) == "150"
+    assert pad6_u64(0u64) == "000000"
+    assert pad6_u64(9u64) == "000009"
+    assert pad6_u64(42u64) == "000042"
+    assert pad6_u64(150u64) == "000150"
+    assert pad6_u64(1234567u64) == "1234567"
 }
 
 test "batch output names only disambiguate colliding inputs" {

@@ -43,10 +43,14 @@ priv fn stem_of(name: str) -> str {
     name.clone()
 }
 
-priv fn pad3_u64(n: u64) -> str {
-    if (n < 10) { return "00$n" }
-    if (n < 100) { return "0$n" }
-    "$n"
+// Six digits keeps frame names sorted for videos up to a million frames.
+priv fn pad6_u64(n: u64) -> str {
+    let digits = "$n"
+    let out = digits
+    while (out.len() < 6) {
+        out = "0$out"
+    }
+    out
 }
 
 priv fn write_out_line(s: str) needs { std.sys.Stdio } fails { CliError } {

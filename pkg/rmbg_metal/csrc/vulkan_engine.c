@@ -49,8 +49,6 @@ typedef struct {
 #define FLAG_CONV_IN_4CH (1u << 4)
 #define FLAG_CONV_OUT_1CH (1u << 5)
 
-#define THUMB_W 128u
-#define THUMB_H 72u
 
 enum { PUSH_BYTES = 128, MAX_DEVICES = 16, MAX_QFAM = 16, COPIERS = 4, COPY_CHUNK = 8 << 20 };
 
@@ -150,14 +148,31 @@ typedef struct {
     uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha, stretch;
 } PcApplyComp;
 typedef struct {
-    uint64_t src, p1, p2;
-    uint32_t src_w, src_h, src_ch;
-} PcThumb;
+    uint64_t src, luma;
+    uint32_t src_w, src_h, src_ch, qw, qh;
+} PcLuma;
 typedef struct {
-    uint64_t cur_src, key_src, key_alpha, bg, out_rgba, out_alpha;
+    uint64_t cur, prev, motion;
+    uint32_t qw, qh, bw, bh;
+} PcMotion;
+typedef struct {
+    uint64_t cur_src, key_src, key_alpha, motion, prev_field, field;
+    uint32_t src_w, src_h, src_ch, bw, bh, has_prev;
+} PcCompose;
+typedef struct {
+    uint64_t field, out4;
+    uint32_t count;
+} PcStats;
+typedef struct {
+    uint64_t cur_src, key_src, key_alpha, bg, out_rgba, out_alpha, field;
     uint32_t src_w, src_h, src_ch;
-    uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha;
-} PcRefine;
+    uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha, bw, bh;
+} PcWarp;
+typedef struct {
+    uint64_t cur_src, prev_src, prev_alpha, alpha, motion, stats;
+    uint32_t src_w, src_h, src_ch, bw, bh;
+    float cut;
+} PcSmooth;
 typedef struct {
     uint64_t prob, mm, src, low;
     uint32_t prob_w, prob_h, src_w, src_h, src_ch, stretch;
@@ -182,8 +197,12 @@ _Static_assert(sizeof(PcComposite) <= PUSH_BYTES, "PcComposite");
 _Static_assert(sizeof(PcBlur) <= PUSH_BYTES, "PcBlur");
 _Static_assert(sizeof(PcFeather) <= PUSH_BYTES, "PcFeather");
 _Static_assert(sizeof(PcApplyComp) <= PUSH_BYTES, "PcApplyComp");
-_Static_assert(sizeof(PcThumb) <= PUSH_BYTES, "PcThumb");
-_Static_assert(sizeof(PcRefine) <= PUSH_BYTES, "PcRefine");
+_Static_assert(sizeof(PcLuma) <= PUSH_BYTES, "PcLuma");
+_Static_assert(sizeof(PcMotion) <= PUSH_BYTES, "PcMotion");
+_Static_assert(sizeof(PcCompose) <= PUSH_BYTES, "PcCompose");
+_Static_assert(sizeof(PcStats) <= PUSH_BYTES, "PcStats");
+_Static_assert(sizeof(PcWarp) <= PUSH_BYTES, "PcWarp");
+_Static_assert(sizeof(PcSmooth) <= PUSH_BYTES, "PcSmooth");
 _Static_assert(sizeof(PcRefineDown) <= PUSH_BYTES, "PcRefineDown");
 _Static_assert(sizeof(PcRefineStep) <= PUSH_BYTES, "PcRefineStep");
 _Static_assert(sizeof(PcRefineFit) <= PUSH_BYTES, "PcRefineFit");
@@ -266,14 +285,23 @@ static const uint32_t CODE_feather_v[] = {
 static const uint32_t CODE_apply_composite[] = {
 #include "spirv/apply_composite.inc"
 };
-static const uint32_t CODE_temporal_build_thumb[] = {
-#include "spirv/temporal_build_thumb.inc"
+static const uint32_t CODE_temporal_luma[] = {
+#include "spirv/temporal_luma.inc"
 };
-static const uint32_t CODE_temporal_frame_diff[] = {
-#include "spirv/temporal_frame_diff.inc"
+static const uint32_t CODE_temporal_motion[] = {
+#include "spirv/temporal_motion.inc"
 };
-static const uint32_t CODE_temporal_edge_refine[] = {
-#include "spirv/temporal_edge_refine.inc"
+static const uint32_t CODE_temporal_compose[] = {
+#include "spirv/temporal_compose.inc"
+};
+static const uint32_t CODE_temporal_stats[] = {
+#include "spirv/temporal_stats.inc"
+};
+static const uint32_t CODE_temporal_warp[] = {
+#include "spirv/temporal_warp.inc"
+};
+static const uint32_t CODE_temporal_smooth[] = {
+#include "spirv/temporal_smooth.inc"
 };
 static const uint32_t CODE_refine_down[] = {
 #include "spirv/refine_down.inc"
@@ -312,9 +340,12 @@ enum PipeId {
     P_FEATHER_H,
     P_FEATHER_V,
     P_APPLY_COMP,
-    P_BUILD_THUMB,
-    P_FRAME_DIFF,
-    P_EDGE_REFINE,
+    P_LUMA,
+    P_MOTION,
+    P_COMPOSE,
+    P_STATS,
+    P_WARP,
+    P_SMOOTH,
     P_REFINE_DOWN,
     P_REFINE_COLOR,
     P_REFINE_FIT,
@@ -351,9 +382,12 @@ static const KernelSpec BASE_KERNELS[P_COUNT] = {
     KSPEC(feather_h),
     KSPEC(feather_v),
     KSPEC(apply_composite),
-    KSPEC(temporal_build_thumb),
-    KSPEC(temporal_frame_diff),
-    KSPEC(temporal_edge_refine),
+    KSPEC(temporal_luma),
+    KSPEC(temporal_motion),
+    KSPEC(temporal_compose),
+    KSPEC(temporal_stats),
+    KSPEC(temporal_warp),
+    KSPEC(temporal_smooth),
     KSPEC(refine_down),
     KSPEC(refine_color),
     KSPEC(refine_fit),
@@ -466,7 +500,11 @@ struct RmbgMetalEngine {
     VkBuf blur_tmp_dev;
     VkBuf blur_dst_dev;
 
-    VkBuf key_thumb_dev;
+    VkBuf q_cur, q_prev, motion_dev, field_cur, field_prev;
+    VkBuf prev_src_dev, prev_alpha_dev;
+    uint32_t t_w, t_h, t_ch;
+    int has_q_prev, has_field, has_smooth_prev, diff_ready;
+    float smooth_cut;
     VkBuf key_src_dev;
     VkBuf key_alpha_dev;
     uint32_t key_w, key_h, key_ch;
@@ -718,7 +756,13 @@ static void destroy_vk(struct RmbgMetalEngine *e) {
         free_buf(e, &e->refine_dev);
         free_buf(e, &e->blur_tmp_dev);
         free_buf(e, &e->blur_dst_dev);
-        free_buf(e, &e->key_thumb_dev);
+        free_buf(e, &e->q_cur);
+        free_buf(e, &e->q_prev);
+        free_buf(e, &e->motion_dev);
+        free_buf(e, &e->field_cur);
+        free_buf(e, &e->field_prev);
+        free_buf(e, &e->prev_src_dev);
+        free_buf(e, &e->prev_alpha_dev);
         free_buf(e, &e->key_src_dev);
         free_buf(e, &e->key_alpha_dev);
         for (int i = 0; i < P_COUNT; i++) {
@@ -1354,8 +1398,7 @@ int32_t rmbg_metal_open(
     e->arena_bytes = arena;
 
     if (!alloc_buf(e, &e->minmax_buf, 16, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false) ||
-        !ensure_host_buf(e, &e->stats_host, 16) ||
-        !alloc_buf(e, &e->key_thumb_dev, THUMB_W * THUMB_H * 16u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false)) {
+        !ensure_host_buf(e, &e->stats_host, 16)) {
         set_err((char *)err_buf, err_cap, "utility buffer alloc failed");
         destroy_vk(e);
         return -18;
@@ -1438,6 +1481,94 @@ static void record_refine(
     *out_gate = q;
 }
 
+static bool temporal_ensure(struct RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
+    if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
+        e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
+        e->t_w = w; e->t_h = h; e->t_ch = ch;
+    }
+    uint64_t q_bytes = (uint64_t)(w / 4u + 1u) * (uint64_t)(h / 4u + 1u) * 4u;
+    uint64_t block_bytes = (uint64_t)div_up(w, 16u) * (uint64_t)div_up(h, 16u) * 16u;
+    if (!ensure_dev_buf(e, &e->q_cur, q_bytes) || !ensure_dev_buf(e, &e->q_prev, q_bytes) ||
+        !ensure_dev_buf(e, &e->motion_dev, block_bytes) || !ensure_dev_buf(e, &e->field_cur, block_bytes) ||
+        !ensure_dev_buf(e, &e->field_prev, block_bytes)) {
+        return false;
+    }
+    if (e->smooth_cut > 0.0f &&
+        (!ensure_dev_buf(e, &e->prev_src_dev, (uint64_t)w * h * ch) ||
+         !ensure_dev_buf(e, &e->prev_alpha_dev, (uint64_t)w * h))) {
+        return false;
+    }
+    return true;
+}
+
+static uint32_t quarter(uint32_t v) { return v >= 4u ? v / 4u : 1u; }
+
+// Quarter-res luma of src_dev, then its motion against the previous frame if there is one.
+static void temporal_motion(struct RmbgMetalEngine *e) {
+    uint32_t qw = quarter(e->t_w), qh = quarter(e->t_h);
+    uint32_t bw = div_up(e->t_w, 16u), bh = div_up(e->t_h, 16u);
+    PcLuma lp = { e->src_dev.addr, e->q_cur.addr, e->t_w, e->t_h, e->t_ch, qw, qh };
+    dispatch(e, P_LUMA, &lp, sizeof(lp), div_up(qw, 16u), div_up(qh, 16u), 1u);
+    barrier_compute(e);
+    if (!e->has_q_prev) return;
+    PcMotion mp = { e->q_cur.addr, e->q_prev.addr, e->motion_dev.addr, qw, qh, bw, bh };
+    dispatch(e, P_MOTION, &mp, sizeof(mp), bw, bh, 1u);
+    barrier_compute(e);
+}
+
+static void temporal_stats(struct RmbgMetalEngine *e, const VkBuf *field) {
+    PcStats sp = { field->addr, e->stats_host.addr, div_up(e->t_w, 16u) * div_up(e->t_h, 16u) };
+    dispatch(e, P_STATS, &sp, sizeof(sp), 1u, 1u, 1u);
+    barrier_compute(e);
+}
+
+// Filters out_alpha_dev in place. Needs temporal_motion() earlier in the same frame.
+static void temporal_smooth(struct RmbgMetalEngine *e) {
+    if (e->smooth_cut <= 0.0f || !e->has_smooth_prev) return;
+    temporal_stats(e, &e->motion_dev);
+    PcSmooth sp = {
+        e->src_dev.addr, e->prev_src_dev.addr, e->prev_alpha_dev.addr, e->out_alpha_dev.addr,
+        e->motion_dev.addr, e->stats_host.addr,
+        e->t_w, e->t_h, e->t_ch, div_up(e->t_w, 16u), div_up(e->t_h, 16u), e->smooth_cut,
+    };
+    dispatch(e, P_SMOOTH, &sp, sizeof(sp), div_up(e->t_w, 16u), div_up(e->t_h, 16u), 1u);
+    barrier_compute(e);
+}
+
+// Makes the current frame the previous one. Records transfers between two compute barriers.
+static void temporal_advance(struct RmbgMetalEngine *e, bool keyframe, bool warped) {
+    size_t pix = (size_t)e->t_w * (size_t)e->t_h;
+    size_t src_bytes = pix * e->t_ch;
+    barrier_compute_to_xfer(e);
+    copy_buf(e, &e->q_cur, &e->q_prev, (uint64_t)quarter(e->t_w) * quarter(e->t_h) * 4u);
+    e->has_q_prev = 1;
+    if (keyframe) {
+        copy_buf(e, &e->src_dev, &e->key_src_dev, src_bytes);
+        copy_buf(e, &e->out_alpha_dev, &e->key_alpha_dev, pix);
+        e->has_field = 0;
+    }
+    if (warped) {
+        copy_buf(e, &e->field_cur, &e->field_prev, (uint64_t)div_up(e->t_w, 16u) * div_up(e->t_h, 16u) * 16u);
+        e->has_field = 1;
+    }
+    if (e->smooth_cut > 0.0f) {
+        copy_buf(e, &e->src_dev, &e->prev_src_dev, src_bytes);
+        copy_buf(e, &e->out_alpha_dev, &e->prev_alpha_dev, pix);
+        e->has_smooth_prev = 1;
+    }
+    e->diff_ready = 0;
+    barrier_xfer_to_compute(e);
+}
+
+int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh) {
+    if (!handle) return -1;
+    struct RmbgMetalEngine *e = (struct RmbgMetalEngine *)(uintptr_t)handle;
+    e->smooth_cut = cut_thresh;
+    e->has_smooth_prev = 0;
+    e->has_q_prev = 0;
+    return 0;
+}
+
 int32_t rmbg_metal_infer(
     uint64_t handle,
     const uint8_t *src_pixels,
@@ -1471,7 +1602,9 @@ int32_t rmbg_metal_infer(
     else if (out_alpha && out_alpha_cap < pix_count) return -21;
 
     uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
-    uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u) ? 1u : 0u;
+    uint32_t smooth = e->smooth_cut > 0.0f ? 1u : 0u;
+    uint32_t temporal = (save_as_keyframe != 0u || smooth != 0u) ? 1u : 0u;
+    uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
     uint32_t need_alpha = (out_alpha != NULL || need_post_comp != 0u || save_as_keyframe != 0u) ? 1u : 0u;
     uint32_t need_rgba_now = (out_rgba != NULL && need_post_comp == 0u) ? 1u : 0u;
 
@@ -1510,6 +1643,7 @@ int32_t rmbg_metal_infer(
             return -5;
         }
     }
+    if (temporal && !temporal_ensure(e, src_w, src_h, src_ch)) return -5;
 
     memcpy(e->src_host.mapped, src_pixels, src_bytes);
     if (bg_bytes > 0) memcpy(e->bg_host.mapped, bg_rgba, bg_bytes);
@@ -1676,6 +1810,14 @@ int32_t rmbg_metal_infer(
         dispatch(e, P_COMPOSITE, &cmp, sizeof(cmp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
     }
 
+    // Before feathering, so warped and smoothed frames are not feathered twice.
+    if (temporal) {
+        barrier_compute(e);
+        temporal_motion(e);
+        temporal_smooth(e);
+        temporal_advance(e, save_as_keyframe != 0u, false);
+    }
+
     if (feather_radius > 0u) {
         PcFeather fp = { e->out_alpha_dev.addr, e->tmp_alpha_dev.addr, src_w, src_h, feather_radius };
         barrier_compute(e);
@@ -1703,22 +1845,15 @@ int32_t rmbg_metal_infer(
     }
 
     if (save_as_keyframe) {
-        barrier_compute(e);
-        PcThumb tp = { e->src_dev.addr, e->out_alpha_dev.addr, e->key_thumb_dev.addr, src_w, src_h, src_ch };
-        dispatch(e, P_BUILD_THUMB, &tp, sizeof(tp), div_up(THUMB_W, 16u), div_up(THUMB_H, 8u), 1u);
+        e->key_w = src_w; e->key_h = src_h; e->key_ch = src_ch;
+        e->has_keyframe = 1;
     }
 
-    if (out_rgba || out_alpha || save_as_keyframe) {
+    if (out_rgba || out_alpha) {
         barrier_compute_to_xfer(e);
-        if (save_as_keyframe) {
-            copy_buf(e, &e->src_dev, &e->key_src_dev, src_bytes);
-            copy_buf(e, &e->out_alpha_dev, &e->key_alpha_dev, pix_count);
-            e->key_w = src_w; e->key_h = src_h; e->key_ch = src_ch;
-            e->has_keyframe = 1;
-        }
         if (out_rgba) copy_buf(e, &e->out_rgba_dev, &e->out_rgba_host, rgba_bytes);
         if (out_alpha) copy_buf(e, &e->out_alpha_dev, &e->out_alpha_host, pix_count);
-        if (out_rgba || out_alpha) barrier_xfer_to_host(e);
+        barrier_xfer_to_host(e);
     }
 
     if (!submit_wait(e, true, t0, out_gpu_ms)) {
@@ -1736,16 +1871,17 @@ int32_t rmbg_metal_video_diff(
     uint32_t src_w,
     uint32_t src_h,
     uint32_t src_ch,
-    float *out_stats3,
+    float *out_stats4,
     float *out_gpu_ms
 ) {
-    if (!handle || !src_pixels || !out_stats3) return -1;
+    if (!handle || !src_pixels || !out_stats4) return -1;
     struct RmbgMetalEngine *e = (struct RmbgMetalEngine *)(uintptr_t)handle;
     if (!e->has_keyframe || e->key_w != src_w || e->key_h != src_h || e->key_ch != src_ch) return -2;
 
     size_t src_bytes = (size_t)src_w * (size_t)src_h * (size_t)src_ch;
     if (!ensure_host_buf(e, &e->src_host, src_bytes) ||
-        !ensure_dev_buf(e, &e->src_dev, src_bytes)) {
+        !ensure_dev_buf(e, &e->src_dev, src_bytes) ||
+        !temporal_ensure(e, src_w, src_h, src_ch)) {
         return -3;
     }
     memcpy(e->src_host.mapped, src_pixels, src_bytes);
@@ -1754,8 +1890,15 @@ int32_t rmbg_metal_video_diff(
     if (!begin_cmd(e, true)) return -4;
     copy_buf(e, &e->src_host, &e->src_dev, src_bytes);
     barrier_xfer_to_compute(e);
-    PcThumb tp = { e->src_dev.addr, e->key_thumb_dev.addr, e->stats_host.addr, src_w, src_h, src_ch };
-    dispatch(e, P_FRAME_DIFF, &tp, sizeof(tp), 1u, 1u, 1u);
+    temporal_motion(e);
+    PcCompose cp = {
+        e->src_dev.addr, e->key_src_dev.addr, e->key_alpha_dev.addr,
+        e->motion_dev.addr, e->field_prev.addr, e->field_cur.addr,
+        src_w, src_h, src_ch, div_up(src_w, 16u), div_up(src_h, 16u), (uint32_t)e->has_field,
+    };
+    dispatch(e, P_COMPOSE, &cp, sizeof(cp), div_up(cp.bw, 8u), div_up(cp.bh, 8u), 1u);
+    barrier_compute(e);
+    temporal_stats(e, &e->field_cur);
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1763,7 +1906,8 @@ int32_t rmbg_metal_video_diff(
     };
     e->vkCmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     if (!submit_wait(e, true, t0, out_gpu_ms)) return -4;
-    memcpy(out_stats3, e->stats_host.mapped, 3u * sizeof(float));
+    e->diff_ready = 1;
+    memcpy(out_stats4, e->stats_host.mapped, 4u * sizeof(float));
     return 0;
 }
 
@@ -1789,6 +1933,7 @@ int32_t rmbg_metal_video_delta_refine(
     if (!handle || !src_pixels) return -1;
     struct RmbgMetalEngine *e = (struct RmbgMetalEngine *)(uintptr_t)handle;
     if (!e->has_keyframe || e->key_w != src_w || e->key_h != src_h || e->key_ch != src_ch) return -2;
+    if (!e->diff_ready) return -2;
 
     size_t src_bytes = (size_t)src_w * (size_t)src_h * (size_t)src_ch;
     size_t pix_count = (size_t)src_w * (size_t)src_h;
@@ -1799,7 +1944,8 @@ int32_t rmbg_metal_video_delta_refine(
     else if (out_alpha && out_alpha_cap < pix_count) return -21;
 
     uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
-    uint32_t need_post = (feather_radius > 0u || do_decon != 0u) ? 1u : 0u;
+    uint32_t smooth = e->smooth_cut > 0.0f ? 1u : 0u;
+    uint32_t need_post = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
     size_t bg_bytes = (bg_mode == RMBG_BG_IMAGE_RGBA && bg_rgba && bg_w > 0 && bg_h > 0)
         ? ((size_t)bg_w * (size_t)bg_h * 4u)
         : 0u;
@@ -1811,6 +1957,7 @@ int32_t rmbg_metal_video_delta_refine(
         !ensure_dev_buf(e, &e->out_rgba_dev, out_rgba ? rgba_bytes : 16) ||
         !ensure_host_buf(e, &e->out_rgba_host, out_rgba ? rgba_bytes : 16) ||
         !ensure_dev_buf(e, &e->out_alpha_dev, (out_alpha || need_post) ? pix_count : 16) ||
+        !temporal_ensure(e, src_w, src_h, src_ch) ||
         !ensure_host_buf(e, &e->out_alpha_host, out_alpha ? pix_count : 16)) {
         return -3;
     }
@@ -1851,20 +1998,25 @@ int32_t rmbg_metal_video_delta_refine(
         bg_addr = e->blur_dst_dev.addr;
     }
 
-    PcRefine rp = {
+    PcWarp wp = {
         .cur_src = e->src_dev.addr,
         .key_src = e->key_src_dev.addr,
         .key_alpha = e->key_alpha_dev.addr,
         .bg = bg_addr,
         .out_rgba = e->out_rgba_dev.addr,
         .out_alpha = e->out_alpha_dev.addr,
+        .field = e->field_cur.addr,
         .src_w = src_w, .src_h = src_h, .src_ch = src_ch,
         .bg_mode = eff_bg_mode, .bg_rgb = bg_rgb_packed,
         .bg_w = eff_bg_w, .bg_h = eff_bg_h,
         .write_rgba = (out_rgba != NULL && need_post == 0u) ? 1u : 0u,
         .write_alpha = (out_alpha != NULL || need_post != 0u) ? 1u : 0u,
+        .bw = div_up(src_w, 16u), .bh = div_up(src_h, 16u),
     };
-    dispatch(e, P_EDGE_REFINE, &rp, sizeof(rp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
+    dispatch(e, P_WARP, &wp, sizeof(wp), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
+    barrier_compute(e);
+    temporal_smooth(e);
+    temporal_advance(e, false, true);
 
     if (feather_radius > 0u) {
         PcFeather fp = { e->out_alpha_dev.addr, e->tmp_alpha_dev.addr, src_w, src_h, feather_radius };

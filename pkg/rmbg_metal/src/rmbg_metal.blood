@@ -40,13 +40,14 @@ extern service MetalShim {
         out_alpha_cap: u64,
         @ptr mut out_gpu_ms: [f32],
     ) -> i32 = "rmbg_metal_infer"
+    fn video_set_smooth(handle: u64, cut_thresh: f32) -> i32 = "rmbg_metal_video_set_smooth"
     fn video_diff(
         handle: u64,
         @ptr src_pixels: [u8],
         src_w: u32,
         src_h: u32,
         src_ch: u32,
-        @ptr mut out_stats3: [f32],
+        @ptr mut out_stats4: [f32],
         @ptr mut out_gpu_ms: [f32],
     ) -> i32 = "rmbg_metal_video_diff"
     fn video_delta_refine(
@@ -96,9 +97,10 @@ pub struct ModelInfo {
 
 @derive(Copy)
 pub struct DiffStats {
-    mean_abs_diff: f32
-    edge_band_diff: f32
-    max_block_diff: f32
+    mean_residual: f32
+    edge_residual: f32
+    bad_fraction: f32
+    uncertain_fraction: f32
     gpu_ms: f32
 }
 
@@ -237,6 +239,13 @@ pub fn infer(
     gpu_ms[0]
 }
 
+pub fn video_set_smooth(engine: view MetalEngine, cut_thresh: f32) needs { MetalShim } fails { MetalError } {
+    let rc = MetalShim.video_set_smooth(engine.handle, cut_thresh)
+    if (rc != 0) {
+        fail MetalError { code: rc, message: "metal video_set_smooth failed" }
+    }
+}
+
 pub fn video_diff(
     engine: view MetalEngine,
     src_pixels: [u8],
@@ -244,16 +253,17 @@ pub fn video_diff(
     src_h: u32,
     src_ch: u32,
 ) -> DiffStats needs { MetalShim } fails { MetalError } {
-    let stats = Vec.filled<f32>(3, 0.0)
+    let stats = Vec.filled<f32>(4, 0.0)
     let gpu_ms = Vec.filled<f32>(1, 0.0)
     let rc = MetalShim.video_diff(engine.handle, src_pixels, src_w, src_h, src_ch, mut stats, mut gpu_ms)
     if (rc != 0) {
         fail MetalError { code: rc, message: "metal video_diff failed" }
     }
     DiffStats {
-        mean_abs_diff: stats[0]
-        edge_band_diff: stats[1]
-        max_block_diff: stats[2]
+        mean_residual: stats[0]
+        edge_residual: stats[1]
+        bad_fraction: stats[2]
+        uncertain_fraction: stats[3]
         gpu_ms: gpu_ms[0]
     }
 }

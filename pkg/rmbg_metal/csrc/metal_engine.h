@@ -61,13 +61,21 @@ int32_t rmbg_metal_infer(
     float *out_gpu_ms
 );
 
+// Temporal alpha filter for video. cut_thresh > 0 enables it for later infer and
+// delta_refine calls and forgets the previous frame; 0 disables it.
+int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh);
+
+// Estimates motion to the last keyframe. out_stats4 = mean motion-compensated
+// residual, residual on matte-edge blocks, badly matched / foreground blocks,
+// mid-alpha share of the warped matte.
+// delta_refine must follow a video_diff on the same frame.
 int32_t rmbg_metal_video_diff(
     uint64_t handle,
     const uint8_t *src_pixels,
     uint32_t src_w,
     uint32_t src_h,
     uint32_t src_ch,
-    float *out_stats3,
+    float *out_stats4,
     float *out_gpu_ms
 );
 
