@@ -1,0 +1,14 @@
+weights/*.onnx
+weights/*.rmbg
+bench/assets/*.mp4
+bench/assets/*.mov
+bench/assets/*.jpg
+bench/assets/*.jpeg
+bench/assets/*.png
+bench/ref_masks/
+bench/.venv/
+rmbg.blood
+rmbg_smoke
+*.o
+*.dSYM/
+.DS_Store

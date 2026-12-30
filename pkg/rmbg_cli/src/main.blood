@@ -1,0 +1,834 @@
+namespace rmbg.cli
+
+@derive(Show)
+struct CliError {
+    message: str
+}
+
+struct BgSpec {
+    mode: u32
+    rgb_packed: u32
+    rgba: Vec<u8>
+    w: u32
+    h: u32
+}
+
+struct VideoProbe {
+    w: u32
+    h: u32
+    fps_str: str
+}
+
+struct VideoResult {
+    frames: u64
+    total_ms: f64
+    fps: f64
+    keyframes: u64
+    skipped: u64
+}
+
+struct Config {
+    model_path: str
+    in_path: str
+    out_path: str
+    bg_arg: str
+    feather: u32
+    raw_alpha_path: str
+    raw_alpha_dir: str
+    delta_skip: bool
+    motion_thresh: f32
+    edge_thresh: f32
+    cut_thresh: f32
+    keyframe_interval: u64
+    verify_weights: bool
+    bench: bool
+    bench_dir: str
+    bench_video: str
+    video_frames: u64
+    smoke: bool
+    show_help: bool
+}
+
+@derive(std.Json)
+struct CliBenchRow {
+    tool: str
+    model: str
+    mode: str
+    device: str
+    weights_bytes: u64
+    arena_bytes: u64
+    cold_start_ms: f64
+    single_image_median_ms: f64
+    single_image_mean_ms: f64
+    video_frames: u64
+    video_total_s: f64
+    video_fps: f64
+    keyframes: u64
+    skipped: u64
+    skip_ratio: f64
+    peak_rss_bytes: u64
+    peak_rss_mb: f64
+}
+
+@derive(std.Json)
+struct CliPhotoRow {
+    kind: str
+    name: str
+    w: u32
+    h: u32
+    gpu_ms: f64
+    wall_ms: f64
+}
+
+priv fn default_config() -> Config {
+    Config {
+        model_path: ""
+        in_path: ""
+        out_path: ""
+        bg_arg: "transparent"
+        feather: 0
+        raw_alpha_path: ""
+        raw_alpha_dir: ""
+        delta_skip: false
+        motion_thresh: 0.045
+        edge_thresh: 0.065
+        cut_thresh: 0.15
+        keyframe_interval: 15
+        verify_weights: false
+        bench: false
+        bench_dir: ""
+        bench_video: ""
+        video_frames: 0
+        smoke: false
+        show_help: false
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+priv fn is_video_path(path: str) -> bool {
+    let lp = lower_ascii(path)
+    lp.ends_with(".mp4") || lp.ends_with(".mov") || lp.ends_with(".webm") || lp.ends_with(".mkv") || lp.ends_with(".avi")
+}
+
+priv fn is_image_name(name: str) -> bool {
+    let ln = lower_ascii(name)
+    ln.ends_with(".jpg") || ln.ends_with(".jpeg") || ln.ends_with(".png")
+}
+
+priv fn stem_of(name: str) -> str {
+    let i = name.len()
+    while (i > 0) {
+        i -= 1
+        if (name.byte(i) == 46) {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn hex_nibble(b: u8) -> u32 fails { CliError } {
+    if (b >= 48 && b <= 57) { return (b - 48).to_u32() }
+    if (b >= 65 && b <= 70) { return (b - 55).to_u32() }
+    if (b >= 97 && b <= 102) { return (b - 87).to_u32() }
+    fail CliError { message: "invalid hex digit in --bg color" }
+}
+
+priv fn parse_hex_rgb(s: str) -> u32 fails { CliError } {
+    if (s.len() != 7 || s.byte(0) != 35) {
+        fail CliError { message: "expected #RRGGBB hex color" }
+    }
+    let r = (hex_nibble(s.byte(1))? << 4) | hex_nibble(s.byte(2))?
+    let g = (hex_nibble(s.byte(3))? << 4) | hex_nibble(s.byte(4))?
+    let b = (hex_nibble(s.byte(5))? << 4) | hex_nibble(s.byte(6))?
+    (r << 16) | (g << 8) | b
+}
+
+priv fn parse_args(args: [str]) -> Config fails { CliError } {
+    let cfg = default_config()
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--help" || a == "-h") {
+            cfg.show_help = true
+            return cfg
+        } else if (a == "--smoke") {
+            cfg.smoke = true
+        } else if (a == "--delta-skip") {
+            cfg.delta_skip = true
+        } else if (a == "--verify-weights") {
+            cfg.verify_weights = true
+        } else if (a == "--bench") {
+            cfg.bench = true
+        } else if (a == "--model") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --model" } }
+            cfg.model_path = args[i].clone()
+        } else if (a == "--in") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --in" } }
+            cfg.in_path = args[i].clone()
+        } else if (a == "--out") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --out" } }
+            cfg.out_path = args[i].clone()
+        } else if (a == "--bg") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bg" } }
+            cfg.bg_arg = args[i].clone()
+        } else if (a == "--feather") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --feather" } }
+            let v = try { std.num.parse_u64(args[i])? } catch { _ => fail CliError { message: "invalid --feather" } }
+            cfg.feather = v.to_u32()
+        } else if (a == "--raw-alpha") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha" } }
+            cfg.raw_alpha_path = args[i].clone()
+        } else if (a == "--raw-alpha-dir") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha-dir" } }
+            cfg.raw_alpha_dir = args[i].clone()
+        } else if (a == "--motion-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --motion-thresh" } }
+            let v = try { std.num.parse_f64(args[i])? } catch { _ => fail CliError { message: "invalid --motion-thresh" } }
+            cfg.motion_thresh = v.to_f32()
+        } else if (a == "--edge-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --edge-thresh" } }
+            let v = try { std.num.parse_f64(args[i])? } catch { _ => fail CliError { message: "invalid --edge-thresh" } }
+            cfg.edge_thresh = v.to_f32()
+        } else if (a == "--cut-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --cut-thresh" } }
+            let v = try { std.num.parse_f64(args[i])? } catch { _ => fail CliError { message: "invalid --cut-thresh" } }
+            cfg.cut_thresh = v.to_f32()
+        } else if (a == "--keyframe-interval") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --keyframe-interval" } }
+            let v = try { std.num.parse_u64(args[i])? } catch { _ => fail CliError { message: "invalid --keyframe-interval" } }
+            cfg.keyframe_interval = v
+        } else if (a == "--bench-dir") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bench-dir" } }
+            cfg.bench_dir = args[i].clone()
+        } else if (a == "--bench-video") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bench-video" } }
+            cfg.bench_video = args[i].clone()
+        } else if (a == "--video-frames") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
+            let v = try { std.num.parse_u64(args[i])? } catch { _ => fail CliError { message: "invalid --video-frames" } }
+            cfg.video_frames = v
+        } else {
+            fail CliError { message: "unknown argument: $a" }
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn load_bg(bg_arg: str) -> BgSpec needs { std.sys.Fs } fails { CliError } {
+    let low = lower_ascii(bg_arg)
+    if (low == "" || low == "transparent") {
+        return BgSpec { mode: 0, rgb_packed: 0, rgba: [], w: 0, h: 0 }
+    }
+    if (bg_arg.starts_with("#")) {
+        let rgb = parse_hex_rgb(bg_arg)?
+        return BgSpec { mode: 1, rgb_packed: rgb, rgba: [], w: 0, h: 0 }
+    }
+    let data = try { std.sys.Fs.read(bg_arg)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read background image: $bg_arg" }
+    }
+    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
+        e => fail CliError { message: "failed to decode background image: $e" }
+    }
+    BgSpec { mode: 2, rgb_packed: 0, rgba: img.pixels, w: img.w, h: img.h }
+}
+
+priv fn make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd
+}
+
+priv fn probe_video(path: str) -> VideoProbe needs { std.sys.Process } fails { CliError } {
+    let args: Vec<str> = [
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate",
+        "-of", "csv=p=0",
+        path.clone(),
+    ]
+    let out = try { std.sys.Process.run(make_cmd("ffprobe", move args))? } catch {
+        _ => fail CliError { message: "ffprobe failed on $path" }
+    }
+    let line = out.stdout.trim()
+    let parts = line.split(",")
+    if (parts.len() < 3) {
+        fail CliError { message: "unexpected ffprobe output: $line" }
+    }
+    let w = try { std.num.parse_u64(parts[0].trim())? } catch { _ => fail CliError { message: "bad video width" } }
+    let h = try { std.num.parse_u64(parts[1].trim())? } catch { _ => fail CliError { message: "bad video height" } }
+    let fps_str = parts[2].trim().clone()
+    VideoProbe { w: w.to_u32(), h: h.to_u32(), fps_str: fps_str }
+}
+
+priv fn pad3_u64(n: u64) -> str {
+    if (n < 10) { return "00$n" }
+    if (n < 100) { return "0$n" }
+    "$n"
+}
+
+priv fn read_exact_frame(
+    mut child: std.sys.IoChild,
+    move carry: std.bytes.Bytes,
+    need: u64,
+    mut out_frame: Vec<u8>,
+) -> (bool, std.bytes.Bytes) fails { CliError } {
+    // Fill out_frame from carry + stdout pipe. Returns false on clean EOF before full frame.
+    let src_pos: u64 = 0
+    let dst_pos: u64 = 0
+    while (dst_pos < need) {
+        if (src_pos < carry.len()) {
+            let avail = carry.len() - src_pos
+            let take = std.num.min(avail, need - dst_pos)
+            let cv = carry.view_of()
+            let i: u64 = 0
+            while (i < take) {
+                out_frame[dst_pos + i] = cv[src_pos + i]
+                i += 1
+            }
+            src_pos += take
+            dst_pos += take
+        } else {
+            carry.clear()
+            src_pos = 0
+            let got = try { child.read_stdout_some(mut carry)? } catch {
+                _ => fail CliError { message: "ffmpeg decode read failed" }
+            }
+            if (got == 0) {
+                carry.clear()
+                return (false, move carry)
+            }
+        }
+    }
+    if (src_pos < carry.len()) {
+        let rem = carry.len() - src_pos
+        let next = std.bytes.Bytes.with_capacity(rem)
+        let cv = carry.view_of()
+        next.push_bytes(cv[src_pos..carry.len()])
+        return (true, move next)
+    }
+    carry.clear()
+    (true, move carry)
+}
+
+priv fn process_image_file(
+    engine: view rmbg.metal.MetalEngine,
+    in_path: str,
+    out_path: str,
+    raw_alpha_path: str,
+    bg: view BgSpec,
+    feather: u32,
+) -> (u32, u32, f32, f64) needs { std.sys.Fs, rmbg.metal.MetalShim } fails { CliError } {
+    let data = try { std.sys.Fs.read(in_path)? } catch {
+        _ => fail CliError { message: "failed to read image: $in_path" }
+    }
+    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
+        e => fail CliError { message: "failed to decode $in_path: $e" }
+    }
+    let pix = img.w.to_u64() * img.h.to_u64()
+    let out_rgba = Vec.filled<u8>(pix * 4, 0)
+    let want_alpha = !raw_alpha_path.is_empty()
+    let out_alpha = if (want_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
+    let bg_opt: Option<[u8]> = if (bg.mode == 2) { .Some(bg.rgba.view_of()) } else { .None }
+
+    let t0 = std.perf.now_ns()
+    let gpu_ms = try {
+        rmbg.metal.infer(
+            engine, img.pixels, img.w, img.h, 4,
+            bg.mode, bg.rgb_packed, bg_opt, bg.w, bg.h,
+            feather, false,
+            mut out_rgba, mut out_alpha, true, want_alpha,
+        )?
+    } catch {
+        e => fail CliError { message: "metal infer failed on $in_path: $e" }
+    }
+    let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+
+    let png = try { rmbg.core.encode_png_rgba(out_rgba, img.w, img.h)? } catch {
+        e => fail CliError { message: "png encode failed: $e" }
+    }
+    try { std.sys.Fs.write(out_path, png)? } catch {
+        _ => fail CliError { message: "failed to write $out_path" }
+    }
+    if (want_alpha) {
+        let apng = try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
+            e => fail CliError { message: "alpha png encode failed: $e" }
+        }
+        try { std.sys.Fs.write(raw_alpha_path, apng)? } catch {
+            _ => fail CliError { message: "failed to write $raw_alpha_path" }
+        }
+    }
+    (img.w, img.h, gpu_ms, wall_ms)
+}
+
+priv fn process_video(
+    engine: view rmbg.metal.MetalEngine,
+    in_path: str,
+    out_path: str,
+    raw_alpha_dir: str,
+    bg: view BgSpec,
+    feather: u32,
+    delta_skip: bool,
+    motion_thresh: f32,
+    edge_thresh: f32,
+    cut_thresh: f32,
+    keyframe_interval: u64,
+    max_frames: u64,
+) -> VideoResult needs { std.sys.Fs, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
+    let vp = probe_video(in_path)?
+    let pix = vp.w.to_u64() * vp.h.to_u64()
+    let frame_in_bytes = pix * 3
+    let frame_out_bytes = pix * 4
+    let write_out = !out_path.is_empty()
+    let want_alpha = !raw_alpha_dir.is_empty()
+    if (want_alpha) {
+        try { std.sys.Fs.make_dir_all(raw_alpha_dir)? } catch {
+            _ => fail CliError { message: "failed to create --raw-alpha-dir: $raw_alpha_dir" }
+        }
+    }
+
+    let dec_args: Vec<str> = ["-v", "error", "-i", in_path.clone()]
+    if (max_frames > 0) {
+        dec_args.push("-frames:v")
+        dec_args.push("$max_frames")
+    }
+    dec_args.push("-f")
+    dec_args.push("rawvideo")
+    dec_args.push("-pix_fmt")
+    dec_args.push("rgb24")
+    dec_args.push("-")
+    let dec_cmd = make_cmd("ffmpeg", move dec_args)
+    let dec_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let dec = try { std.sys.spawn_io(dec_cmd, dec_opts)? } catch {
+        _ => fail CliError { message: "failed to spawn ffmpeg decoder" }
+    }
+
+    let enc_opt: Option<std.sys.IoChild> = if (write_out) {
+        let size_str = "${vp.w}x${vp.h}"
+        let enc_args: Vec<str> = [
+            "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgba",
+            "-s", size_str, "-r", vp.fps_str.clone(),
+            "-i", "-",
+        ]
+        if (bg.mode == 0) {
+            // Lossless alpha-preserving QuickTime Animation (qtrle) in .mov
+            enc_args.push("-c:v")
+            enc_args.push("qtrle")
+            enc_args.push("-pix_fmt")
+            enc_args.push("argb")
+        } else {
+            enc_args.push("-c:v")
+            enc_args.push("libx264")
+            enc_args.push("-preset")
+            enc_args.push("fast")
+            enc_args.push("-crf")
+            enc_args.push("18")
+            enc_args.push("-pix_fmt")
+            enc_args.push("yuv420p")
+        }
+        enc_args.push(out_path.clone())
+        let enc_cmd = make_cmd("ffmpeg", move enc_args)
+        let enc = try { std.sys.spawn_io(enc_cmd, std.sys.SpawnOptions.piped())? } catch {
+            _ => {
+                dec.abort()
+                fail CliError { message: "failed to spawn ffmpeg encoder" }
+            }
+        }
+        .Some(move enc)
+    } else {
+        .None
+    }
+
+    let sched = rmbg.core.TemporalScheduler.new(keyframe_interval, motion_thresh, cut_thresh, edge_thresh)
+    let frame_buf = Vec.filled<u8>(frame_in_bytes, 0)
+    let out_rgba = if (write_out) { Vec.filled<u8>(frame_out_bytes, 0) } else { [] }
+    let out_alpha = if (want_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
+    let bg_opt: Option<[u8]> = if (bg.mode == 2) { .Some(bg.rgba.view_of()) } else { .None }
+    let carry = std.bytes.Bytes.with_capacity(frame_in_bytes)
+    let frame_idx: u64 = 0
+    let t0 = std.perf.now_ns()
+    let loop_err: Option<CliError> = .None
+
+    loop {
+        let step = try { read_exact_frame(mut dec, move carry, frame_in_bytes, mut frame_buf)? }
+        let ok = false
+        match move step {
+            .Ok((k, next_carry)) => {
+                ok = k
+                carry = move next_carry
+            }
+            .Err(e) => {
+                loop_err = .Some(e)
+                break
+            }
+        }
+        if (!ok) {
+            break
+        }
+        let do_full = true
+        if (delta_skip) {
+            if (frame_idx == 0) {
+                let _ = sched.decide(1.0, 1.0, 1.0)
+                do_full = true
+            } else {
+                let ds_res = try { rmbg.metal.video_diff(engine, frame_buf, vp.w, vp.h, 3)? }
+                match ds_res {
+                    .Ok(ds) => {
+                        match sched.decide(ds.mean_abs_diff, ds.edge_band_diff, ds.max_block_diff) {
+                            rmbg.core.FrameAction.FullInference => { do_full = true }
+                            rmbg.core.FrameAction.DeltaRefine => { do_full = false }
+                        }
+                    }
+                    .Err(e) => {
+                        loop_err = .Some(CliError { message: "video_diff failed: $e" })
+                        break
+                    }
+                }
+            }
+        } else {
+            sched.mark_keyframe()
+            do_full = true
+        }
+
+        let gpu_res = if (do_full) {
+            try {
+                rmbg.metal.infer(
+                    engine, frame_buf, vp.w, vp.h, 3,
+                    bg.mode, bg.rgb_packed, bg_opt, bg.w, bg.h,
+                    feather, delta_skip,
+                    mut out_rgba, mut out_alpha, write_out, want_alpha,
+                )?
+            }
+        } else {
+            try {
+                rmbg.metal.video_delta_refine(
+                    engine, frame_buf, vp.w, vp.h, 3,
+                    bg.mode, bg.rgb_packed, bg_opt, bg.w, bg.h,
+                    feather,
+                    mut out_rgba, mut out_alpha, write_out, want_alpha,
+                )?
+            }
+        }
+        match gpu_res {
+            .Ok(_) => ()
+            .Err(e) => {
+                loop_err = .Some(CliError { message: "video gpu step failed at frame $frame_idx: $e" })
+                break
+            }
+        }
+
+        if (write_out) {
+            let w_fail = false
+            let next_enc: Option<std.sys.IoChild> = match move enc_opt {
+                .Some(enc_c) => {
+                    let wr = try { enc_c.write_all(out_rgba)? }
+                    if (wr.is_err()) { w_fail = true }
+                    .Some(move enc_c)
+                }
+                .None => .None
+            }
+            enc_opt = move next_enc
+            if (w_fail) {
+                loop_err = .Some(CliError { message: "ffmpeg encoder write failed at frame $frame_idx" })
+                break
+            }
+        }
+        if (want_alpha) {
+            let apng_res = try { rmbg.core.encode_png_gray(out_alpha, vp.w, vp.h)? }
+            match move apng_res {
+                .Ok(apng) => {
+                    let apath = std.path.join(raw_alpha_dir, "frame_${pad3_u64(frame_idx)}.png")
+                    let wr = try { std.sys.Fs.write(apath, apng)? }
+                    if (wr.is_err()) {
+                        loop_err = .Some(CliError { message: "failed to write $apath" })
+                        break
+                    }
+                }
+                .Err(e) => {
+                    loop_err = .Some(CliError { message: "alpha png encode failed: $e" })
+                    break
+                }
+            }
+        }
+        frame_idx += 1
+    }
+
+    let total_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    if (loop_err.is_some()) {
+        dec.abort()
+        match move enc_opt {
+            .Some(enc_a) => { enc_a.abort() }
+            .None => ()
+        }
+        match loop_err {
+            .Some(err) => { fail err }
+            .None => ()
+        }
+    } else {
+        let _ = try { dec.close_exit()? } catch { _ => std.sys.Exit.Unknown }
+        match move enc_opt {
+            .Some(enc_done) => {
+                let _ = try { enc_done.close_exit()? } catch { _ => std.sys.Exit.Unknown }
+            }
+            .None => ()
+        }
+    }
+    let fps = if (total_ms > 0.0) { frame_idx.to_f64() / (total_ms / 1000.0) } else { 0.0 }
+    VideoResult {
+        frames: frame_idx
+        total_ms: total_ms
+        fps: fps
+        keyframes: sched.total_keyframes()
+        skipped: sched.total_skipped()
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        _ => false
+    }
+}
+
+priv fn sort_strs(mut xs: Vec<str>) {
+    xs.sort()
+}
+
+priv fn sort_f64s(mut xs: Vec<f64>) {
+    std.perf.stats.sort_f64(mut xs)
+}
+
+priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
+    if (cfg.show_help) {
+        let msg = "Usage:\n  rmbg.blood --model weights.rmbg --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|bg.png] [--feather N] [--raw-alpha mask.png]\n  rmbg.blood --model weights.rmbg --in photos_dir --out out_dir\n  rmbg.blood --model weights.rmbg --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.045] [--edge-thresh 0.065] [--cut-thresh 0.15] [--keyframe-interval 15] [--raw-alpha-dir dir]\n  rmbg.blood --model weights.rmbg --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  rmbg.blood --smoke\n"
+        try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+        return 0
+    }
+    if (cfg.smoke) {
+        let res = try { rmbg.metal.run_smoke_test()? } catch {
+            e => fail CliError { message: "smoke failed: $e" }
+        }
+        try { std.sys.Stdio.write_out("core=${rmbg.core.version()} device=${res.device_name} fp16_sum=${res.fp16_sum}\n")? } catch { _ => () }
+        return 0
+    }
+    if (cfg.model_path.is_empty()) {
+        fail CliError { message: "missing required --model <weights.rmbg>" }
+    }
+    if (cfg.verify_weights) {
+        let raw = try { std.sys.Fs.read(cfg.model_path)? } catch {
+            _ => fail CliError { message: "failed to read weights for verification" }
+        }
+        let _ = try { rmbg.core.parse_manifest(raw, true)? } catch {
+            e => fail CliError { message: "weight manifest verification failed: $e" }
+        }
+    }
+
+    let t_open = std.perf.now_ns()
+    let engine = try { rmbg.metal.open(cfg.model_path)? } catch {
+        e => fail CliError { message: "failed to open Metal engine: $e" }
+    }
+    defer rmbg.metal.close(move engine)
+    let open_ms = (std.perf.now_ns() - t_open).to_f64() / 1000000.0
+    let dev = rmbg.metal.device_name(engine)
+    let mi = try { rmbg.metal.info(engine)? } catch {
+        e => fail CliError { message: "failed to read model info: $e" }
+    }
+    let bg = load_bg(cfg.bg_arg)?
+
+    if (cfg.bench) {
+        let photo_names: Vec<str> = []
+        if (!cfg.bench_dir.is_empty()) {
+            let entries = try { std.sys.Fs.list(cfg.bench_dir)? } catch {
+                _ => fail CliError { message: "failed to list --bench-dir" }
+            }
+            for e in entries {
+                if (is_image_name(e.name)) {
+                    photo_names.push(e.name.clone())
+                }
+            }
+            sort_strs(mut photo_names)
+        }
+        // Warmup on first image (measured into cold_start_ms)
+        let cold_start_ms = open_ms
+        if (photo_names.len() > 0) {
+            let wp = std.path.join(cfg.bench_dir, photo_names[0])
+            let wdata = try { std.sys.Fs.read(wp)? } catch { _ => fail CliError { message: "read warmup failed" } }
+            let wimg = try { rmbg.core.decode_rgba(wdata, 100000000)? } catch { e => fail CliError { message: "decode warmup: $e" } }
+            let empty_r: Vec<u8> = []
+            let empty_a: Vec<u8> = []
+            let bg_opt: Option<[u8]> = .None
+            let tw = std.perf.now_ns()
+            let _ = try {
+                rmbg.metal.infer(engine, wimg.pixels, wimg.w, wimg.h, 4, 0, 0, bg_opt, 0, 0, 0, false, mut empty_r, mut empty_a, false, false)?
+            } catch { e => fail CliError { message: "warmup infer: $e" } }
+            cold_start_ms = open_ms + (std.perf.now_ns() - tw).to_f64() / 1000000.0
+        }
+
+        let times_ms: Vec<f64> = []
+        let sum_ms: f64 = 0.0
+        for nm in photo_names {
+            let p = std.path.join(cfg.bench_dir, nm)
+            let pdata = try { std.sys.Fs.read(p)? } catch { _ => fail CliError { message: "read $p failed" } }
+            let pimg = try { rmbg.core.decode_rgba(pdata, 100000000)? } catch { e => fail CliError { message: "decode $p: $e" } }
+            let pix = pimg.w.to_u64() * pimg.h.to_u64()
+            let out_r = Vec.filled<u8>(pix * 4, 0)
+            let out_a: Vec<u8> = []
+            let bg_opt: Option<[u8]> = .None
+            let ts = std.perf.now_ns()
+            let gms = try {
+                rmbg.metal.infer(engine, pimg.pixels, pimg.w, pimg.h, 4, 0, 0, bg_opt, 0, 0, 0, false, mut out_r, mut out_a, true, false)?
+            } catch { e => fail CliError { message: "infer $p: $e" } }
+            let wms = (std.perf.now_ns() - ts).to_f64() / 1000000.0
+            times_ms.push(wms)
+            sum_ms = sum_ms + wms
+            let pr = CliPhotoRow { kind: "photo", name: nm.clone(), w: pimg.w, h: pimg.h, gpu_ms: gms.to_f64(), wall_ms: wms }
+            let line = std.json.encode(pr)
+            try { std.sys.Stdio.write_out("$line\n")? } catch { _ => () }
+        }
+        let median_ms: f64 = 0.0
+        let mean_ms: f64 = 0.0
+        if (times_ms.len() > 0) {
+            mean_ms = sum_ms / times_ms.len().to_f64()
+            sort_f64s(mut times_ms)
+            median_ms = times_ms[times_ms.len() / 2]
+        }
+
+        let vr = VideoResult { frames: 0, total_ms: 0.0, fps: 0.0, keyframes: 0, skipped: 0 }
+        if (!cfg.bench_video.is_empty()) {
+            vr = process_video(
+                engine, cfg.bench_video, "", "", bg, cfg.feather,
+                cfg.delta_skip, cfg.motion_thresh, cfg.edge_thresh, cfg.cut_thresh,
+                cfg.keyframe_interval, cfg.video_frames,
+            )?
+        }
+        let rss_b = rmbg.metal.peak_rss_bytes()
+        let skip_r = if (vr.frames > 0) { vr.skipped.to_f64() / vr.frames.to_f64() } else { 0.0 }
+        let mode_s = if (cfg.delta_skip) { "delta-skip" } else { "full" }
+        let summary = CliBenchRow {
+            tool: "rmbg.blood"
+            model: "isnet-general-use-fp16"
+            mode: mode_s
+            device: dev
+            weights_bytes: mi.weights_bytes
+            arena_bytes: mi.arena_bytes
+            cold_start_ms: cold_start_ms
+            single_image_median_ms: median_ms
+            single_image_mean_ms: mean_ms
+            video_frames: vr.frames
+            video_total_s: vr.total_ms / 1000.0
+            video_fps: vr.fps
+            keyframes: vr.keyframes
+            skipped: vr.skipped
+            skip_ratio: skip_r
+            peak_rss_bytes: rss_b
+            peak_rss_mb: rss_b.to_f64() / 1048576.0
+        }
+        let sline = std.json.encode(summary)
+        try { std.sys.Stdio.write_out("$sline\n")? } catch { _ => () }
+        return 0
+    }
+
+    if (cfg.in_path.is_empty() || cfg.out_path.is_empty()) {
+        fail CliError { message: "missing required --in and --out" }
+    }
+
+    if (is_dir(cfg.in_path)) {
+        try { std.sys.Fs.make_dir_all(cfg.out_path)? } catch {
+            _ => fail CliError { message: "failed to create output dir: ${cfg.out_path}" }
+        }
+        let entries = try { std.sys.Fs.list(cfg.in_path)? } catch {
+            _ => fail CliError { message: "failed to list input dir: ${cfg.in_path}" }
+        }
+        let names: Vec<str> = []
+        for e in entries {
+            if (is_image_name(e.name)) {
+                names.push(e.name.clone())
+            }
+        }
+        sort_strs(mut names)
+        for nm in names {
+            let ip = std.path.join(cfg.in_path, nm)
+            let op = std.path.join(cfg.out_path, "${stem_of(nm)}.png")
+            let ap = if (!cfg.raw_alpha_dir.is_empty()) {
+                try { std.sys.Fs.make_dir_all(cfg.raw_alpha_dir)? } catch { _ => () }
+                std.path.join(cfg.raw_alpha_dir, "${stem_of(nm)}.png")
+            } else {
+                ""
+            }
+            let (w, h, gms, wms) = process_image_file(engine, ip, op, ap, bg, cfg.feather)?
+            try { std.sys.Stdio.write_out("$nm (${w}x${h}) -> $op gpu=${gms}ms wall=${wms}ms\n")? } catch { _ => () }
+        }
+        return 0
+    }
+
+    if (is_video_path(cfg.in_path)) {
+        let vr = process_video(
+            engine, cfg.in_path, cfg.out_path, cfg.raw_alpha_dir, bg, cfg.feather,
+            cfg.delta_skip, cfg.motion_thresh, cfg.edge_thresh, cfg.cut_thresh,
+            cfg.keyframe_interval, cfg.video_frames,
+        )?
+        try {
+            std.sys.Stdio.write_out("video frames=${vr.frames} fps=${vr.fps} keyframes=${vr.keyframes} skipped=${vr.skipped} -> ${cfg.out_path}\n")?
+        } catch { _ => () }
+        return 0
+    }
+
+    let (w, h, gms, wms) = process_image_file(engine, cfg.in_path, cfg.out_path, cfg.raw_alpha_path, bg, cfg.feather)?
+    try { std.sys.Stdio.write_out("${cfg.in_path} (${w}x${h}) -> ${cfg.out_path} gpu=${gms}ms wall=${wms}ms\n")? } catch { _ => () }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, rmbg.metal.MetalShim } {
+        try {
+            let args = std.os.args()
+            let cfg = parse_args(args)?
+            run_cli(cfg)?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("rmbg.blood error: $message")
+                1
+            }
+        }
+    }
+}

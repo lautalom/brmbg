@@ -1,0 +1,13 @@
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":81.27483367919922,"wall_ms":88.062208}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":80.98837280273438,"wall_ms":81.619208}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":81.46483612060547,"wall_ms":82.837042}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":82.00199890136719,"wall_ms":91.316333}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":91.70370483398438,"wall_ms":119.129167}
+{"tool":"rmbg.blood","model":"isnet-general-use-fp16","mode":"full","device":"Apple M6","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":127.024626,"single_image_median_ms":88.062208,"single_image_mean_ms":92.5927916,"video_frames":300,"video_total_s":25.973819084,"video_fps":11.550091999555102,"keyframes":0,"skipped":0,"skip_ratio":0.0,"peak_rss_bytes":428851200,"peak_rss_mb":408.984375}
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":80.86445617675781,"wall_ms":86.398541}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":80.33412170410156,"wall_ms":80.982375}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":80.66687774658203,"wall_ms":82.104666}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":92.2333755493164,"wall_ms":103.362708}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":82.2038345336914,"wall_ms":110.321833}
+{"tool":"rmbg.blood","model":"isnet-general-use-fp16","mode":"delta-skip","device":"Apple M6","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":110.555125,"single_image_median_ms":86.398541,"single_image_mean_ms":92.6340246,"video_frames":300,"video_total_s":12.429316,"video_fps":24.13648506482577,"keyframes":138,"skipped":162,"skip_ratio":0.54,"peak_rss_bytes":428965888,"peak_rss_mb":409.09375}
+{"kind": "cold_start_e2e_cli", "image": "02_product.jpg", "wall_ms": 149.52}

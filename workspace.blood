@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "pkg/rmbg_core",
+        "pkg/rmbg_metal",
+        "pkg/rmbg_cli",
+    ]
+}

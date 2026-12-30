@@ -1,0 +1,63 @@
+namespace rmbg.core
+
+@derive(std.Json)
+pub struct BenchRecord {
+    name: str
+    w: u32
+    h: u32
+    latency_ms: f64
+    iou: f64
+    mae: f64
+    keyframes: u64
+    skipped: u64
+    backend: str
+}
+
+pub fn compute_iou(pred: [u8], ref_mask: [u8], threshold: u8) -> f64 {
+    let n = pred.len()
+    if n == 0u64 && ref_mask.len() == 0u64 {
+        return 1.0
+    }
+    if n != ref_mask.len() {
+        return 0.0
+    }
+    let inter: u64 = 0u64
+    let uni: u64 = 0u64
+    for i in 0u64..n {
+        let p = pred[i] >= threshold
+        let r = ref_mask[i] >= threshold
+        if p && r {
+            inter = inter + 1u64
+            uni = uni + 1u64
+        } else if p || r {
+            uni = uni + 1u64
+        }
+    }
+    if uni == 0u64 {
+        1.0
+    } else {
+        inter.to_f64() / uni.to_f64()
+    }
+}
+
+pub fn compute_mae(pred: [u8], ref_mask: [u8]) -> f64 {
+    let n = pred.len()
+    if n == 0u64 && ref_mask.len() == 0u64 {
+        return 0.0
+    }
+    if n != ref_mask.len() {
+        return 1.0
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..n {
+        let a = pred[i].to_u64()
+        let b = ref_mask[i].to_u64()
+        let diff = if a >= b { a - b } else { b - a }
+        sum = sum + diff
+    }
+    sum.to_f64() / (n.to_f64() * 255.0)
+}
+
+pub fn format_bench_jsonl(rec: BenchRecord) -> str {
+    std.json.encode(rec)
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "rmbg.cli"
+    version: "0.1.0"
+    entry: "rmbg.cli.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Clock]
+    deps: [
+        Dep { name: "rmbg.core", caps: [] }
+        Dep { name: "rmbg.metal", caps: [], allow_ffi: true }
+    ]
+}

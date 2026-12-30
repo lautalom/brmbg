@@ -1,0 +1,457 @@
+namespace rmbg.core
+
+pub const RMBG_FORMAT_VERSION: u32 = 1u32
+pub const RMBG_HEADER_SIZE: u64 = 64u64
+pub const RMBG_SLOT_ENTRY_SIZE: u64 = 16u64
+pub const RMBG_TENSOR_ENTRY_SIZE: u64 = 96u64
+pub const RMBG_OP_ENTRY_SIZE: u64 = 64u64
+pub const RMBG_PAGE_ALIGN: u64 = 16384u64
+pub const RMBG_TENSOR_ALIGN: u64 = 64u64
+
+pub const RMBG_SLOT_FLAG_INPUT: u32 = 1u32
+pub const RMBG_SLOT_FLAG_LOGIT_OUT: u32 = 2u32
+
+pub const RMBG_DTYPE_FP16: u16 = 1u16
+pub const RMBG_DTYPE_FP32: u16 = 2u16
+
+pub const RMBG_OP_CONV2D: u16 = 1u16
+pub const RMBG_OP_MAXPOOL2D: u16 = 2u16
+pub const RMBG_OP_UPSAMPLE_BILINEAR: u16 = 3u16
+pub const RMBG_OP_CONCAT: u16 = 4u16
+pub const RMBG_OP_ADD: u16 = 5u16
+pub const RMBG_OP_SIGMOID: u16 = 6u16
+
+pub const RMBG_OP_FLAG_FUSE_RELU: u16 = 1u16
+pub const RMBG_OP_FLAG_ALIGN_CORNERS: u16 = 2u16
+pub const RMBG_OP_FLAG_HALF_PIXEL: u16 = 4u16
+pub const RMBG_OP_FLAG_OUTPUT_FP32: u16 = 8u16
+pub const RMBG_OP_FLAG_CONV_IN_4CH: u16 = 16u16
+pub const RMBG_OP_FLAG_CONV_OUT_1CH: u16 = 32u16
+
+@derive(Copy, Eq, Show)
+pub enum WeightError {
+    Truncated { need: u64, got: u64 }
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    BadHeaderCrc { expected: u32, got: u32 }
+    BadTablesCrc { expected: u32, got: u32 }
+    BadFileAlignment { len: u64 }
+    InvalidLayout
+    InvalidTensor { index: u32 }
+    MisalignedTensor { index: u32, offset: u64 }
+    TensorOutOfBounds { index: u32, offset: u64, nbytes: u64, file_len: u64 }
+    BadTensorCrc { index: u32, expected: u32, got: u32 }
+    InvalidOp { index: u32 }
+    InvalidSlotRef { op_index: u32, slot: i16 }
+    InvalidTensorRef { op_index: u32, tensor_index: i32 }
+}
+
+@derive(Copy)
+pub struct ModelHeader {
+    version: u32
+    arch_id: u32
+    input_h: u32
+    input_w: u32
+    norm_mean: [f32; 3]
+    norm_std: [f32; 3]
+    tensor_count: u32
+    op_count: u32
+    num_slots: u32
+    header_crc32: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SlotSpec {
+    max_bytes: u64
+    max_c: u32
+    flags: u32
+}
+
+pub struct TensorEntry {
+    name: str
+    dtype: u16
+    ndims: u16
+    crc32: u32
+    dims: [u32; 4]
+    offset: u64
+    nbytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct OpEntry {
+    op_type: u16
+    flags: u16
+    in0_slot: i16
+    in1_slot: i16
+    out_slot: i16
+    reserved: i16
+    w_tensor: i32
+    b_tensor: i32
+    kh: u16
+    kw: u16
+    sh: u16
+    sw: u16
+    ph: u16
+    pw: u16
+    dh: u16
+    dw: u16
+    h_in: u16
+    w_in: u16
+    c_in: u16
+    h_out: u16
+    w_out: u16
+    c_out: u16
+    in1_c: u16
+    pad_bottom: u16
+    pad_right: u16
+    groups: u16
+}
+
+pub struct ModelManifest {
+    header: ModelHeader
+    slots: Vec<SlotSpec>
+    tensors: Vec<TensorEntry>
+    ops: Vec<OpEntry>
+    data_start: u64
+    file_len: u64
+    tables_crc32: u32
+}
+
+priv fn crc32_byte(crc_in: u32, b: u8) -> u32 {
+    let c = crc_in ^ b.to_u32()
+    loop (k: u32 = 0u32, acc: u32 = c) {
+        if k >= 8u32 {
+            break acc
+        }
+        let next = if (acc & 1u32) != 0u32 {
+            (acc >> 1u32) ^ 0xEDB8_8320u32
+        } else {
+            acc >> 1u32
+        }
+        continue(k + 1u32, next)
+    }
+}
+
+priv fn crc32_table() -> [u32; 256] {
+    let tbl: [u32; 256] = [0u32; 256]
+    for i in 0u64..256u64 {
+        let c = i.to_u32()
+        let v = loop (k: u32 = 0u32, acc: u32 = c) {
+            if k >= 8u32 {
+                break acc
+            }
+            let next = if (acc & 1u32) != 0u32 {
+                (acc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                acc >> 1u32
+            }
+            continue(k + 1u32, next)
+        }
+        tbl[i] = v
+    }
+    tbl
+}
+
+// Standard IEEE CRC-32 (reflected polynomial 0xEDB88320).
+pub fn crc32(data: [u8]) -> u32 {
+    let n = data.len()
+    if n < 64u64 {
+        let out = loop (i: u64 = 0u64, acc: u32 = 0xFFFF_FFFFu32) {
+            if i >= n {
+                break acc
+            }
+            continue(i + 1u64, crc32_byte(acc, data[i]))
+        }
+        return out ^ 0xFFFF_FFFFu32
+    }
+    let tbl = crc32_table()
+    let out = loop (i: u64 = 0u64, acc: u32 = 0xFFFF_FFFFu32) {
+        if i >= n {
+            break acc
+        }
+        let idx = ((acc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        continue(i + 1u64, tbl[idx] ^ (acc >> 8u32))
+    }
+    out ^ 0xFFFF_FFFFu32
+}
+
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if b != 0u64 && a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn align_up(value: u64, align: u64) -> Option<u64> {
+    if align == 0u64 {
+        return .None
+    }
+    let rem = value % align
+    if rem == 0u64 {
+        .Some(value)
+    } else {
+        checked_add(value, align - rem)
+    }
+}
+
+priv fn load_f32_le(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+priv fn has_magic(data: [u8]) -> bool {
+    data[0] == 0x52u8 // R
+        && data[1] == 0x4Du8 // M
+        && data[2] == 0x42u8 // B
+        && data[3] == 0x47u8 // G
+        && data[4] == 0x57u8 // W
+        && data[5] == 0x54u8 // T
+        && data[6] == 0x30u8 // 0
+        && data[7] == 0x31u8 // 1
+}
+
+priv fn decode_tensor_name(data: [u8], start: u64, index: u32) -> str fails { WeightError } {
+    let nul_at = loop (k: u64 = 0u64) {
+        if k >= 56u64 {
+            break 56u64
+        }
+        if data[start + k] == 0u8 {
+            break k
+        }
+        continue(k + 1u64)
+    }
+    try {
+        std.bytes.to_str(data[start..start + nul_at])?
+    } catch {
+        std.Malformed { .. } => fail WeightError.InvalidTensor { index }
+    }
+}
+
+pub fn parse_manifest(data: [u8], verify_payloads: bool) -> ModelManifest fails { WeightError } {
+    let file_len = data.len()
+    if file_len < RMBG_HEADER_SIZE {
+        fail WeightError.Truncated { need: RMBG_HEADER_SIZE, got: file_len }
+    }
+    if !has_magic(data) {
+        fail WeightError.BadMagic
+    }
+
+    let version = std.bytes.load_u32_le(data, 8u64)
+    if version != RMBG_FORMAT_VERSION {
+        fail WeightError.UnsupportedVersion { version }
+    }
+
+    let header_crc = std.bytes.load_u32_le(data, 60u64)
+    let got_header_crc = crc32(data[0u64..60u64])
+    if got_header_crc != header_crc {
+        fail WeightError.BadHeaderCrc { expected: header_crc, got: got_header_crc }
+    }
+
+    if file_len % RMBG_PAGE_ALIGN != 0u64 {
+        fail WeightError.BadFileAlignment { len: file_len }
+    }
+
+    let arch_id = std.bytes.load_u32_le(data, 12u64)
+    let input_h = std.bytes.load_u32_le(data, 16u64)
+    let input_w = std.bytes.load_u32_le(data, 20u64)
+    let norm_mean: [f32; 3] = [
+        load_f32_le(data, 24u64),
+        load_f32_le(data, 28u64),
+        load_f32_le(data, 32u64),
+    ]
+    let norm_std: [f32; 3] = [
+        load_f32_le(data, 36u64),
+        load_f32_le(data, 40u64),
+        load_f32_le(data, 44u64),
+    ]
+    let tensor_count = std.bytes.load_u32_le(data, 48u64)
+    let op_count = std.bytes.load_u32_le(data, 52u64)
+    let num_slots = std.bytes.load_u32_le(data, 56u64)
+
+    let header = ModelHeader {
+        version,
+        arch_id,
+        input_h,
+        input_w,
+        norm_mean,
+        norm_std,
+        tensor_count,
+        op_count,
+        num_slots,
+        header_crc32: header_crc,
+    }
+
+    let .Some(slots_bytes) = checked_mul(num_slots.to_u64(), RMBG_SLOT_ENTRY_SIZE) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(tensors_off) = checked_add(RMBG_HEADER_SIZE, slots_bytes) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(tensors_bytes) = checked_mul(tensor_count.to_u64(), RMBG_TENSOR_ENTRY_SIZE) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(ops_off) = checked_add(tensors_off, tensors_bytes) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(ops_bytes) = checked_mul(op_count.to_u64(), RMBG_OP_ENTRY_SIZE) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(tables_end) = checked_add(ops_off, ops_bytes) else {
+        fail WeightError.InvalidLayout
+    }
+    let .Some(tables_crc_end) = checked_add(tables_end, 4u64) else {
+        fail WeightError.InvalidLayout
+    }
+    if tables_crc_end > file_len {
+        fail WeightError.Truncated { need: tables_crc_end, got: file_len }
+    }
+
+    let .Some(data_start) = align_up(tables_crc_end, RMBG_PAGE_ALIGN) else {
+        fail WeightError.InvalidLayout
+    }
+    if data_start > file_len {
+        fail WeightError.Truncated { need: data_start, got: file_len }
+    }
+
+    let tables_crc = std.bytes.load_u32_le(data, tables_end)
+    let got_tables_crc = crc32(data[RMBG_HEADER_SIZE..tables_end])
+    if got_tables_crc != tables_crc {
+        fail WeightError.BadTablesCrc { expected: tables_crc, got: got_tables_crc }
+    }
+
+    let slots: Vec<SlotSpec> = Vec.new()
+    for si in 0u64..num_slots.to_u64() {
+        let off = RMBG_HEADER_SIZE + si * RMBG_SLOT_ENTRY_SIZE
+        slots.push(SlotSpec {
+            max_bytes: std.bytes.load_u64_le(data, off),
+            max_c: std.bytes.load_u32_le(data, off + 8u64),
+            flags: std.bytes.load_u32_le(data, off + 12u64),
+        })
+    }
+
+    let tensors: Vec<TensorEntry> = Vec.new()
+    for ti in 0u64..tensor_count.to_u64() {
+        let idx = ti.to_u32()
+        let off = tensors_off + ti * RMBG_TENSOR_ENTRY_SIZE
+        let name = decode_tensor_name(data, off, idx)?
+        let dtype = std.bytes.load_u16_le(data, off + 56u64)
+        let ndims = std.bytes.load_u16_le(data, off + 58u64)
+        if dtype != RMBG_DTYPE_FP16 && dtype != RMBG_DTYPE_FP32 {
+            fail WeightError.InvalidTensor { index: idx }
+        }
+        if ndims < 1u16 || ndims > 4u16 {
+            fail WeightError.InvalidTensor { index: idx }
+        }
+        let tcrc = std.bytes.load_u32_le(data, off + 60u64)
+        let dims: [u32; 4] = [
+            std.bytes.load_u32_le(data, off + 64u64),
+            std.bytes.load_u32_le(data, off + 68u64),
+            std.bytes.load_u32_le(data, off + 72u64),
+            std.bytes.load_u32_le(data, off + 76u64),
+        ]
+        let t_offset = std.bytes.load_u64_le(data, off + 80u64)
+        let nbytes = std.bytes.load_u64_le(data, off + 88u64)
+
+        if t_offset < data_start || t_offset > file_len || nbytes > file_len - t_offset {
+            fail WeightError.TensorOutOfBounds { index: idx, offset: t_offset, nbytes, file_len }
+        }
+        if t_offset % RMBG_TENSOR_ALIGN != 0u64 {
+            fail WeightError.MisalignedTensor { index: idx, offset: t_offset }
+        }
+        if verify_payloads {
+            let got_tcrc = crc32(data[t_offset..t_offset + nbytes])
+            if got_tcrc != tcrc {
+                fail WeightError.BadTensorCrc { index: idx, expected: tcrc, got: got_tcrc }
+            }
+        }
+        tensors.push(TensorEntry {
+            name,
+            dtype,
+            ndims,
+            crc32: tcrc,
+            dims,
+            offset: t_offset,
+            nbytes,
+        })
+    }
+
+    let ops: Vec<OpEntry> = Vec.new()
+    for oi in 0u64..op_count.to_u64() {
+        let idx = oi.to_u32()
+        let off = ops_off + oi * RMBG_OP_ENTRY_SIZE
+        let op_type = std.bytes.load_u16_le(data, off)
+        if op_type < RMBG_OP_CONV2D || op_type > RMBG_OP_SIGMOID {
+            fail WeightError.InvalidOp { index: idx }
+        }
+        let flags = std.bytes.load_u16_le(data, off + 2u64)
+        let in0_slot = std.bytes.load_i16_le(data, off + 4u64)
+        let in1_slot = std.bytes.load_i16_le(data, off + 6u64)
+        let out_slot = std.bytes.load_i16_le(data, off + 8u64)
+        let reserved = std.bytes.load_i16_le(data, off + 10u64)
+        let w_tensor = std.bytes.load_i32_le(data, off + 12u64)
+        let b_tensor = std.bytes.load_i32_le(data, off + 16u64)
+
+        if in0_slot < 0i16 || in0_slot.to_u64() >= num_slots.to_u64() {
+            fail WeightError.InvalidSlotRef { op_index: idx, slot: in0_slot }
+        }
+        if out_slot < 0i16 || out_slot.to_u64() >= num_slots.to_u64() {
+            fail WeightError.InvalidSlotRef { op_index: idx, slot: out_slot }
+        }
+        if in1_slot != -1i16 && (in1_slot < 0i16 || in1_slot.to_u64() >= num_slots.to_u64()) {
+            fail WeightError.InvalidSlotRef { op_index: idx, slot: in1_slot }
+        }
+        if w_tensor != -1i32 && (w_tensor < 0i32 || w_tensor.to_u64() >= tensor_count.to_u64()) {
+            fail WeightError.InvalidTensorRef { op_index: idx, tensor_index: w_tensor }
+        }
+        if b_tensor != -1i32 && (b_tensor < 0i32 || b_tensor.to_u64() >= tensor_count.to_u64()) {
+            fail WeightError.InvalidTensorRef { op_index: idx, tensor_index: b_tensor }
+        }
+
+        ops.push(OpEntry {
+            op_type,
+            flags,
+            in0_slot,
+            in1_slot,
+            out_slot,
+            reserved,
+            w_tensor,
+            b_tensor,
+            kh: std.bytes.load_u16_le(data, off + 20u64),
+            kw: std.bytes.load_u16_le(data, off + 22u64),
+            sh: std.bytes.load_u16_le(data, off + 24u64),
+            sw: std.bytes.load_u16_le(data, off + 26u64),
+            ph: std.bytes.load_u16_le(data, off + 28u64),
+            pw: std.bytes.load_u16_le(data, off + 30u64),
+            dh: std.bytes.load_u16_le(data, off + 32u64),
+            dw: std.bytes.load_u16_le(data, off + 34u64),
+            h_in: std.bytes.load_u16_le(data, off + 36u64),
+            w_in: std.bytes.load_u16_le(data, off + 38u64),
+            c_in: std.bytes.load_u16_le(data, off + 40u64),
+            h_out: std.bytes.load_u16_le(data, off + 42u64),
+            w_out: std.bytes.load_u16_le(data, off + 44u64),
+            c_out: std.bytes.load_u16_le(data, off + 46u64),
+            in1_c: std.bytes.load_u16_le(data, off + 48u64),
+            pad_bottom: std.bytes.load_u16_le(data, off + 50u64),
+            pad_right: std.bytes.load_u16_le(data, off + 52u64),
+            groups: std.bytes.load_u16_le(data, off + 54u64),
+        })
+    }
+
+    ModelManifest {
+        header,
+        slots,
+        tensors,
+        ops,
+        data_start,
+        file_len,
+        tables_crc32: tables_crc,
+    }
+}

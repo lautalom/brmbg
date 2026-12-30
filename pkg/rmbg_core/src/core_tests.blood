@@ -1,0 +1,555 @@
+namespace rmbg.core
+
+priv fn put_f32_le(mut buf: Vec<u8>, at: u64, val: f32) {
+    std.Vec.put_u32_le(mut buf, at, std.f32.to_bits(val))
+}
+
+priv fn make_synthetic_rmbg() -> Vec<u8> {
+    // 1 slot (16B), 1 tensor (96B), 1 op (64B) => tables_end = 64 + 176 = 240, CRC at 240..244, data_start = 16384
+    let payload: Vec<u8> = Vec.new()
+    for i in 0u64..16u64 {
+        payload.push((i + 1u64).to_u8())
+    }
+    let payload_crc = crc32(payload.view_of())
+
+    let buf = std.Vec.zeroed_u8(32768u64)
+    // Magic "RMBGWT01"
+    buf[0] = 0x52u8
+    buf[1] = 0x4Du8
+    buf[2] = 0x42u8
+    buf[3] = 0x47u8
+    buf[4] = 0x57u8
+    buf[5] = 0x54u8
+    buf[6] = 0x30u8
+    buf[7] = 0x31u8
+    std.Vec.put_u32_le(mut buf, 8u64, 1u32)      // version
+    std.Vec.put_u32_le(mut buf, 12u64, 1u32)     // arch_id
+    std.Vec.put_u32_le(mut buf, 16u64, 1024u32)  // input_h
+    std.Vec.put_u32_le(mut buf, 20u64, 1024u32)  // input_w
+    put_f32_le(mut buf, 24u64, 0.5)
+    put_f32_le(mut buf, 28u64, 0.5)
+    put_f32_le(mut buf, 32u64, 0.5)
+    put_f32_le(mut buf, 36u64, 1.0)
+    put_f32_le(mut buf, 40u64, 1.0)
+    put_f32_le(mut buf, 44u64, 1.0)
+    std.Vec.put_u32_le(mut buf, 48u64, 1u32)     // tensor_count
+    std.Vec.put_u32_le(mut buf, 52u64, 1u32)     // op_count
+    std.Vec.put_u32_le(mut buf, 56u64, 1u32)     // num_slots
+    let hcrc = crc32(buf.view_of()[0u64..60u64])
+    std.Vec.put_u32_le(mut buf, 60u64, hcrc)
+
+    // Slot 0 at offset 64
+    std.Vec.put_u64_le(mut buf, 64u64, 4096u64)
+    std.Vec.put_u32_le(mut buf, 72u64, 4u32)
+    std.Vec.put_u32_le(mut buf, 76u64, 1u32)
+
+    // Tensor 0 at offset 80: name "w0"
+    buf[80] = 0x77u8
+    buf[81] = 0x30u8
+    std.Vec.put_u16_le(mut buf, 80u64 + 56u64, RMBG_DTYPE_FP16)
+    std.Vec.put_u16_le(mut buf, 80u64 + 58u64, 1u16)
+    std.Vec.put_u32_le(mut buf, 80u64 + 60u64, payload_crc)
+    std.Vec.put_u32_le(mut buf, 80u64 + 64u64, 8u32)
+    std.Vec.put_u64_le(mut buf, 80u64 + 80u64, 16384u64)
+    std.Vec.put_u64_le(mut buf, 80u64 + 88u64, 16u64)
+
+    // Op 0 at offset 176: CONV2D
+    std.Vec.put_u16_le(mut buf, 176u64, RMBG_OP_CONV2D)
+    std.Vec.put_u16_le(mut buf, 176u64 + 2u64, RMBG_OP_FLAG_FUSE_RELU)
+    std.Vec.put_u16_le(mut buf, 176u64 + 4u64, 0u16)      // in0_slot = 0
+    std.Vec.put_u16_le(mut buf, 176u64 + 6u64, 0xFFFFu16) // in1_slot = -1
+    std.Vec.put_u16_le(mut buf, 176u64 + 8u64, 0u16)      // out_slot = 0
+    std.Vec.put_u32_le(mut buf, 176u64 + 12u64, 0u32)     // w_tensor = 0
+    std.Vec.put_u32_le(mut buf, 176u64 + 16u64, 0xFFFF_FFFFu32) // b_tensor = -1
+    std.Vec.put_u16_le(mut buf, 176u64 + 20u64, 3u16)
+    std.Vec.put_u16_le(mut buf, 176u64 + 22u64, 3u16)
+    std.Vec.put_u16_le(mut buf, 176u64 + 24u64, 1u16)
+    std.Vec.put_u16_le(mut buf, 176u64 + 26u64, 1u16)
+    std.Vec.put_u16_le(mut buf, 176u64 + 54u64, 1u16)
+
+    // Tables CRC at offset 240 covering [64..240]
+    let tcrc = crc32(buf.view_of()[64u64..240u64])
+    std.Vec.put_u32_le(mut buf, 240u64, tcrc)
+
+    // Payload at 16384
+    std.Vec.copy_from_slice(mut buf, 16384u64, payload.view_of(), 0u64, 16u64)
+    buf
+}
+
+priv fn resign_tables_crc(mut buf: Vec<u8>, tables_end: u64) {
+    let tcrc = crc32(buf.view_of()[64u64..tables_end])
+    std.Vec.put_u32_le(mut buf, tables_end, tcrc)
+}
+
+test "crc32 known vector" {
+    let s = "123456789"
+    assert crc32(std.bytes.of_str(s).view_of()) == 0xCBF4_3926u32
+    let empty: [u8] = []
+    assert crc32(empty) == 0u32
+}
+
+test "crc32 long matches table path" {
+    let buf = std.Vec.zeroed_u8(128u64)
+    for i in 0u64..128u64 {
+        buf[i] = ((i * 37u64 + 13u64) & 0xFFu64).to_u8()
+    }
+    let got = crc32(buf.view_of())
+    let check_ref = loop (i: u64 = 0u64, acc: u32 = 0xFFFF_FFFFu32) {
+        if i >= 128u64 { break acc ^ 0xFFFF_FFFFu32 }
+        let c = acc ^ buf[i].to_u32()
+        let next = loop (k: u32 = 0u32, a: u32 = c) {
+            if k >= 8u32 { break a }
+            let n = if (a & 1u32) != 0u32 { (a >> 1u32) ^ 0xEDB8_8320u32 } else { a >> 1u32 }
+            continue(k + 1u32, n)
+        }
+        continue(i + 1u64, next)
+    }
+    assert got == check_ref
+}
+
+test "manifest parser accepts valid synthetic rmbg" {
+    let buf = make_synthetic_rmbg()
+    let m = parse_manifest(buf.view_of(), true)?
+    assert m.header.version == 1u32
+    assert m.header.input_h == 1024u32
+    assert m.header.input_w == 1024u32
+    assert m.slots.len() == 1u64
+    assert m.tensors.len() == 1u64
+    assert m.tensors[0].name == "w0"
+    assert m.tensors[0].offset == 16384u64
+    assert m.tensors[0].nbytes == 16u64
+    assert m.ops.len() == 1u64
+    assert m.ops[0].op_type == RMBG_OP_CONV2D
+    assert m.ops[0].in1_slot == -1i16
+    assert m.ops[0].b_tensor == -1i32
+    assert m.data_start == 16384u64
+}
+
+test "manifest parser rejects bad magic" {
+    let buf = make_synthetic_rmbg()
+    buf[0] = 0x58u8
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.BadMagic => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects truncated buffer" {
+    let short = std.Vec.zeroed_u8(32u64)
+    let ok = try {
+        let _ = parse_manifest(short.view_of(), false)?
+        false
+    } catch {
+        WeightError.Truncated { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects bad header crc" {
+    let buf = make_synthetic_rmbg()
+    buf[12] = 9u8
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.BadHeaderCrc { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects bad tables crc" {
+    let buf = make_synthetic_rmbg()
+    buf[72] = 99u8
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.BadTablesCrc { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects out-of-bounds tensor offset" {
+    let buf = make_synthetic_rmbg()
+    std.Vec.put_u64_le(mut buf, 80u64 + 80u64, 32768u64)
+    resign_tables_crc(mut buf, 240u64)
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.TensorOutOfBounds { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects misaligned tensor offset" {
+    let buf = make_synthetic_rmbg()
+    std.Vec.put_u64_le(mut buf, 80u64 + 80u64, 16384u64 + 4u64)
+    resign_tables_crc(mut buf, 240u64)
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.MisalignedTensor { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects bad payload crc" {
+    let buf = make_synthetic_rmbg()
+    buf[16384] = 0xEEu8
+    let ok = try {
+        let _ = parse_manifest(buf.view_of(), true)?
+        false
+    } catch {
+        WeightError.BadTensorCrc { .. } => true
+        _ => ?
+    }
+    assert ok
+}
+
+test "manifest parser rejects invalid slot and tensor refs" {
+    let buf1 = make_synthetic_rmbg()
+    std.Vec.put_u16_le(mut buf1, 176u64 + 4u64, 5u16)
+    resign_tables_crc(mut buf1, 240u64)
+    let bad_slot = try {
+        let _ = parse_manifest(buf1.view_of(), false)?
+        false
+    } catch {
+        WeightError.InvalidSlotRef { .. } => true
+        _ => ?
+    }
+    assert bad_slot
+
+    let buf2 = make_synthetic_rmbg()
+    std.Vec.put_u32_le(mut buf2, 176u64 + 12u64, 3u32)
+    resign_tables_crc(mut buf2, 240u64)
+    let bad_tensor = try {
+        let _ = parse_manifest(buf2.view_of(), false)?
+        false
+    } catch {
+        WeightError.InvalidTensorRef { .. } => true
+        _ => ?
+    }
+    assert bad_tensor
+}
+
+test "resize dimensions odd non-square and 4k" {
+    let rgb1 = std.Vec.zeroed_u8(3u64)
+    let (r1, i1) = resize_rgb_bilinear(rgb1.view_of(), 1u32, 1u32, 13u32, 7u32, ResizeMode.Stretch)
+    assert r1.len() == 13u64 * 7u64 * 3u64
+    assert i1.content_w == 13u32 && i1.content_h == 7u32
+
+    let rgb13 = std.Vec.zeroed_u8(13u64 * 7u64 * 3u64)
+    let (r2, i2) = resize_rgb_bilinear(rgb13.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Letterbox)
+    assert r2.len() == 16u64 * 16u64 * 3u64
+    assert i2.content_w == 16u32 && i2.content_h == 9u32
+
+    let rgb1080 = std.Vec.zeroed_u8(1920u64 * 1080u64 * 3u64)
+    let (r3, _) = resize_rgb_bilinear(rgb1080.view_of(), 1920u32, 1080u32, 64u32, 36u32, ResizeMode.Stretch)
+    assert r3.len() == 64u64 * 36u64 * 3u64
+
+    let rgb4k = std.Vec.zeroed_u8(3840u64 * 2160u64 * 3u64)
+    let (r4, _) = resize_rgb_bilinear(rgb4k.view_of(), 3840u32, 2160u32, 32u32, 18u32, ResizeMode.Letterbox)
+    assert r4.len() == 32u64 * 18u64 * 3u64
+}
+
+test "normalize safe on zero max_val and zero std" {
+    let rgb: Vec<u8> = Vec.new()
+    rgb.push(0u8)
+    rgb.push(128u8)
+    rgb.push(255u8)
+    let mean: [f32; 3] = [0.5, 0.5, 0.5]
+    let bad_std: [f32; 3] = [0.0, std.f32.NAN, 1.0]
+    let out_chw = normalize_rgb_imagenet(rgb.view_of(), 1u32, 1u32, 0.0, mean, bad_std, TensorLayout.Chw)
+    assert out_chw.len() == 3u64
+    for i in 0u64..3u64 {
+        assert std.f32.is_finite(out_chw[i])
+    }
+    let out_nhwc = normalize_rgb_imagenet(rgb.view_of(), 1u32, 1u32, 255.0, mean, [0.5, 0.5, 0.5], TensorLayout.Nhwc)
+    assert out_nhwc.len() == 3u64
+    assert std.f32.abs(out_nhwc[0] - (-1.0)) < 0.001
+    assert std.f32.abs(out_nhwc[2] - 1.0) < 0.001
+}
+
+test "sanitize alpha adversarial floats" {
+    let adv: Vec<f32> = Vec.new()
+    adv.push(std.f32.NAN)
+    adv.push(std.f32.INFINITY)
+    adv.push(std.f32.NEG_INFINITY)
+    adv.push(-0.0)
+    adv.push(1e30)
+    adv.push(-1e30)
+    adv.push(0.0)
+    adv.push(1.0)
+
+    let raw = sanitize_alpha_u8(adv.view_of(), false, false)
+    assert raw.len() == 8u64
+    assert raw[0] == 0u8
+    assert raw[1] == 0u8
+    assert raw[2] == 0u8
+    assert raw[3] == 0u8
+    assert raw[4] == 255u8
+    assert raw[5] == 0u8
+    assert raw[6] == 0u8
+    assert raw[7] == 255u8
+
+    let sig = sanitize_alpha_u8(adv.view_of(), true, true)
+    assert sig.len() == 8u64
+    assert sig[0] == 0u8
+    assert sig[1] == 0u8
+    assert sig[2] == 0u8
+    assert sig[4] == 255u8
+    assert sig[5] == 0u8
+
+    let tiny: Vec<f32> = Vec.new()
+    tiny.push(0.0001)
+    tiny.push(0.0005)
+    let suppressed = sanitize_alpha_u8(tiny.view_of(), false, true)
+    assert suppressed[0] == 0u8 && suppressed[1] == 0u8
+
+    let flat: Vec<f32> = Vec.new()
+    flat.push(0.5)
+    flat.push(0.5)
+    let flat_out = sanitize_alpha_u8(flat.view_of(), false, true)
+    assert flat_out[0] == 128u8 && flat_out[1] == 128u8
+}
+
+test "compositing invariants" {
+    let rgb: Vec<u8> = Vec.new()
+    // 3 pixels: (200, 100, 50), (200, 100, 50), (200, 100, 50)
+    for _ in 0u64..3u64 {
+        rgb.push(200u8)
+        rgb.push(100u8)
+        rgb.push(50u8)
+    }
+    let alpha: Vec<u8> = Vec.new()
+    alpha.push(0u8)
+    alpha.push(128u8)
+    alpha.push(255u8)
+
+    let tr = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.Transparent)
+    assert tr.len() == 12u64
+    assert tr[0] == 200u8 && tr[1] == 100u8 && tr[2] == 50u8 && tr[3] == 0u8
+    assert tr[4] == 200u8 && tr[7] == 128u8
+    assert tr[8] == 200u8 && tr[11] == 255u8
+
+    let solid = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.SolidRgb { r: 20u8, g: 40u8, b: 60u8 })
+    assert solid[0] == 20u8 && solid[1] == 40u8 && solid[2] == 60u8 && solid[3] == 255u8
+    let mid_r = solid[4].to_i32()
+    assert mid_r >= 109i32 && mid_r <= 111i32
+    assert solid[7] == 255u8
+    assert solid[8] == 200u8 && solid[9] == 100u8 && solid[10] == 50u8 && solid[11] == 255u8
+
+    let bg_rgba: Vec<u8> = Vec.new()
+    bg_rgba.push(10u8)
+    bg_rgba.push(20u8)
+    bg_rgba.push(30u8)
+    bg_rgba.push(128u8)
+    let bg_out = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.Background { rgba: bg_rgba, w: 1u32, h: 1u32 })
+    assert bg_out[0] == 10u8 && bg_out[1] == 20u8 && bg_out[2] == 30u8 && bg_out[3] == 255u8
+    assert bg_out[8] == 200u8 && bg_out[11] == 255u8
+}
+
+test "feathering preserves constant masks and bounds" {
+    let flat = std.Vec.zeroed_u8(13u64 * 7u64)
+    for i in 0u64..flat.len() {
+        flat[i] = 173u8
+    }
+    let out = feather_alpha_u8(flat.view_of(), 13u32, 7u32, 2u32)
+    assert out.len() == flat.len()
+    for i in 0u64..out.len() {
+        assert out[i] == 173u8
+    }
+
+    let imp = std.Vec.zeroed_u8(9u64 * 9u64)
+    imp[4u64 * 9u64 + 4u64] = 255u8
+    let blurred = feather_alpha_u8(imp.view_of(), 9u32, 9u32, 1u32)
+    assert blurred[4u64 * 9u64 + 4u64] > 0u8
+    assert blurred[4u64 * 9u64 + 4u64] < 255u8
+    assert blurred[0] == 0u8
+}
+
+test "temporal scheduler invariants" {
+    let s = TemporalScheduler.new(5u64, 0.05, 0.30, 0.10)
+    // Frame 0 is always FullInference
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
+    // Zero-diff consecutive frames return DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    // Frame 5 hits max_keyframe_interval (5 - 0 >= 5)
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
+    // High max_block_diff scene cut forces FullInference
+    assert s.decide(0.01, 0.0, 0.35) == FrameAction.FullInference
+    // High mean_diff scene cut forces FullInference
+    assert s.decide(0.40, 0.0, 0.0) == FrameAction.FullInference
+    // Manual keyframe promotion adjusts counters without double-counting
+    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    s.mark_keyframe()
+    let kf_after = s.total_keyframes()
+    s.mark_keyframe()
+    assert s.total_keyframes() == kf_after
+    assert s.total_keyframes() == 5u64
+    assert s.total_skipped() == 4u64
+}
+
+test "metrics iou mae and jsonl" {
+    let empty: [u8] = []
+    assert compute_iou(empty, empty, 128u8) == 1.0
+    assert compute_mae(empty, empty) == 0.0
+
+    let a: Vec<u8> = Vec.new()
+    let b: Vec<u8> = Vec.new()
+    let c: Vec<u8> = Vec.new()
+    a.push(255u8)
+    a.push(0u8)
+    b.push(255u8)
+    b.push(0u8)
+    c.push(0u8)
+    c.push(255u8)
+
+    assert compute_iou(a.view_of(), b.view_of(), 128u8) == 1.0
+    assert compute_mae(a.view_of(), b.view_of()) == 0.0
+    assert compute_iou(a.view_of(), c.view_of(), 128u8) == 0.0
+    assert compute_mae(a.view_of(), c.view_of()) == 1.0
+
+    let half: Vec<u8> = Vec.new()
+    half.push(255u8)
+    half.push(255u8)
+    let m = compute_mae(a.view_of(), half.view_of())
+    assert m > 0.499 && m < 0.501
+
+    let rec = BenchRecord {
+        name: "01_portrait_hair.jpg",
+        w: 2967u32,
+        h: 2278u32,
+        latency_ms: 12.5,
+        iou: 0.99,
+        mae: 0.01,
+        keyframes: 1u64,
+        skipped: 0u64,
+        backend: "metal",
+    }
+    let line = format_bench_jsonl(rec)
+    assert line.contains("\"name\":\"01_portrait_hair.jpg\"")
+    assert line.contains("\"backend\":\"metal\"")
+}
+
+test "image_io png roundtrip and bad magic" {
+    let rgba: Vec<u8> = Vec.new()
+    // 2x1 RGBA with transparency
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(0u8)
+    rgba.push(128u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    let encoded = encode_png_rgba(rgba.view_of(), 2u32, 1u32)?
+    let decoded = decode_rgba(encoded.view_of(), 0u64)?
+    assert decoded.w == 2u32 && decoded.h == 1u32
+    assert decoded.pixels[0] == 255u8 && decoded.pixels[3] == 128u8
+    assert decoded.pixels[5] == 255u8 && decoded.pixels[7] == 255u8
+
+    let junk: Vec<u8> = Vec.new()
+    junk.push(1u8)
+    junk.push(2u8)
+    junk.push(3u8)
+    let bad = try {
+        let _ = decode_rgba(junk.view_of(), 0u64)?
+        false
+    } catch {
+        ImageError.Unsupported => true
+        _ => ?
+    }
+    assert bad
+}
+
+test "manifest parser rejects bad version and bad file alignment" {
+    let buf = make_synthetic_rmbg()
+    std.Vec.put_u32_le(mut buf, 8u64, 2u32)
+    let hcrc = crc32(buf.view_of()[0u64..60u64])
+    std.Vec.put_u32_le(mut buf, 60u64, hcrc)
+    let bad_ver = try {
+        let _ = parse_manifest(buf.view_of(), false)?
+        false
+    } catch {
+        WeightError.UnsupportedVersion { .. } => true
+        _ => ?
+    }
+    assert bad_ver
+
+    let unaligned = std.Vec.zeroed_u8(16385u64)
+    unaligned[0] = 0x52u8
+    unaligned[1] = 0x4Du8
+    unaligned[2] = 0x42u8
+    unaligned[3] = 0x47u8
+    unaligned[4] = 0x57u8
+    unaligned[5] = 0x54u8
+    unaligned[6] = 0x30u8
+    unaligned[7] = 0x31u8
+    std.Vec.put_u32_le(mut unaligned, 8u64, 1u32)
+    let hcrc2 = crc32(unaligned.view_of()[0u64..60u64])
+    std.Vec.put_u32_le(mut unaligned, 60u64, hcrc2)
+    let bad_align = try {
+        let _ = parse_manifest(unaligned.view_of(), false)?
+        false
+    } catch {
+        WeightError.BadFileAlignment { .. } => true
+        _ => ?
+    }
+    assert bad_align
+}
+
+test "resize_rgb_bilinear_f32 chw and nhwc lengths" {
+    let rgb = std.Vec.zeroed_u8(13u64 * 7u64 * 3u64)
+    let mean: [f32; 3] = [0.5, 0.5, 0.5]
+    let std_v: [f32; 3] = [1.0, 1.0, 1.0]
+    let (chw, i1) = resize_rgb_bilinear_f32(rgb.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Stretch, TensorLayout.Chw, mean, std_v)
+    assert chw.len() == 16u64 * 16u64 * 3u64
+    assert i1.pad_x == 0u32 && i1.pad_y == 0u32
+    let (nhwc, i2) = resize_rgb_bilinear_f32(rgb.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Letterbox, TensorLayout.Nhwc, mean, std_v)
+    assert nhwc.len() == 16u64 * 16u64 * 3u64
+    assert i2.pad_y > 0u32
+    for i in 0u64..chw.len() {
+        assert std.f32.is_finite(chw[i])
+        assert std.f32.is_finite(nhwc[i])
+    }
+}
+
+test "image_io gray roundtrip rgb decode and pixel limit" {
+    let gray: Vec<u8> = Vec.new()
+    gray.push(0u8)
+    gray.push(64u8)
+    gray.push(192u8)
+    gray.push(255u8)
+    let png = encode_png_gray(gray.view_of(), 2u32, 2u32)?
+    let rgb = decode_rgb(png.view_of(), 0u64)?
+    assert rgb.w == 2u32 && rgb.h == 2u32
+    assert rgb.pixels.len() == 12u64
+    assert rgb.pixels[0] == 0u8 && rgb.pixels[3] == 64u8 && rgb.pixels[6] == 192u8 && rgb.pixels[9] == 255u8
+
+    let limited = try {
+        let _ = decode_rgba(png.view_of(), 2u64)?
+        false
+    } catch {
+        ImageError.PixelLimit { .. } => true
+        _ => ?
+    }
+    assert limited
+
+    let back_rgba = rgb_to_rgba(rgb.pixels.view_of(), 2u32, 2u32)?
+    assert back_rgba.len() == 16u64 && back_rgba[3] == 255u8 && back_rgba[15] == 255u8
+}

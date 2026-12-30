@@ -1,0 +1,265 @@
+namespace rmbg.metal
+
+extern service MetalShim {
+    fn smoke_test(@ptr mut out_buf: [u8], out_cap: u64, @ptr mut out_sum: [f32]) -> i32 = "rmbg_metal_smoke_test"
+    fn open(
+        @ptr path: [u8],
+        path_len: u64,
+        @ptr mut out_handle: [u64],
+        @ptr mut err_buf: [u8],
+        err_cap: u64,
+    ) -> i32 = "rmbg_metal_open"
+    fn close(handle: u64) = "rmbg_metal_close"
+    fn device_name(handle: u64, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "rmbg_metal_device_name"
+    fn info(handle: u64, @ptr mut out_meta5: [u32], @ptr mut out_bytes2: [u64]) -> i32 = "rmbg_metal_info"
+    fn infer(
+        handle: u64,
+        @ptr src_pixels: [u8],
+        src_w: u32,
+        src_h: u32,
+        src_ch: u32,
+        bg_mode: u32,
+        bg_rgb_packed: u32,
+        @ptr bg_rgba: Option<[u8]>,
+        bg_w: u32,
+        bg_h: u32,
+        feather_radius: u32,
+        save_as_keyframe: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_cap: u64,
+        @ptr mut out_alpha: [u8],
+        out_alpha_cap: u64,
+        @ptr mut out_gpu_ms: [f32],
+    ) -> i32 = "rmbg_metal_infer"
+    fn video_diff(
+        handle: u64,
+        @ptr src_pixels: [u8],
+        src_w: u32,
+        src_h: u32,
+        src_ch: u32,
+        @ptr mut out_stats3: [f32],
+        @ptr mut out_gpu_ms: [f32],
+    ) -> i32 = "rmbg_metal_video_diff"
+    fn video_delta_refine(
+        handle: u64,
+        @ptr src_pixels: [u8],
+        src_w: u32,
+        src_h: u32,
+        src_ch: u32,
+        bg_mode: u32,
+        bg_rgb_packed: u32,
+        @ptr bg_rgba: Option<[u8]>,
+        bg_w: u32,
+        bg_h: u32,
+        feather_radius: u32,
+        @ptr mut out_rgba: [u8],
+        out_rgba_cap: u64,
+        @ptr mut out_alpha: [u8],
+        out_alpha_cap: u64,
+        @ptr mut out_gpu_ms: [f32],
+    ) -> i32 = "rmbg_metal_video_delta_refine"
+    fn last_error(handle: u64, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "rmbg_metal_last_error"
+    fn peak_rss_bytes() -> u64 = "rmbg_metal_peak_rss_bytes"
+}
+
+@derive(Show)
+pub struct MetalError {
+    code: i32
+    message: str
+}
+
+pub struct SmokeResult {
+    device_name: str
+    fp16_sum: f32
+}
+
+pub struct ModelInfo {
+    input_w: u32
+    input_h: u32
+    op_count: u32
+    tensor_count: u32
+    num_slots: u32
+    weights_bytes: u64
+    arena_bytes: u64
+}
+
+pub struct DiffStats {
+    mean_abs_diff: f32
+    edge_band_diff: f32
+    max_block_diff: f32
+    gpu_ms: f32
+}
+
+pub struct MetalEngine {
+    priv handle: u64
+}
+
+priv fn cstr_to_str(buf: [u8]) -> str {
+    let i: u64 = 0
+    while (i < buf.len()) {
+        if (buf[i] == 0) {
+            break
+        }
+        i += 1
+    }
+    if (i == 0) {
+        return ""
+    }
+    let slice = buf[0..i]
+    try { std.text.from_utf8_slice(slice)? } catch { _ => "invalid utf8" }
+}
+
+pub fn run_smoke_test() -> SmokeResult needs { MetalShim } fails { MetalError } {
+    let name_buf = Vec.filled<u8>(256, 0)
+    let name_cap = name_buf.len()
+    let sum_buf = Vec.filled<f32>(1, 0.0)
+    let rc = MetalShim.smoke_test(mut name_buf, name_cap, mut sum_buf)
+    if (rc != 0) {
+        fail MetalError { code: rc, message: "metal smoke test failed" }
+    }
+    SmokeResult {
+        device_name: cstr_to_str(name_buf)
+        fp16_sum: sum_buf[0]
+    }
+}
+
+pub fn open(weights_path: str) -> MetalEngine needs { MetalShim } fails { MetalError } {
+    let path_bytes = std.bytes.of_str(weights_path)
+    let path_len = path_bytes.len()
+    let h_buf = Vec.filled<u64>(1, 0)
+    let err_buf = Vec.filled<u8>(512, 0)
+    let err_cap = err_buf.len()
+    let rc = MetalShim.open(path_bytes, path_len, mut h_buf, mut err_buf, err_cap)
+    if (rc != 0 || h_buf[0] == 0) {
+        fail MetalError { code: rc, message: cstr_to_str(err_buf) }
+    }
+    MetalEngine { handle: h_buf[0] }
+}
+
+pub fn close(move engine: MetalEngine) needs { MetalShim } {
+    if (engine.handle != 0) {
+        MetalShim.close(engine.handle)
+    }
+}
+
+pub fn device_name(engine: view MetalEngine) -> str needs { MetalShim } {
+    let buf = Vec.filled<u8>(256, 0)
+    let cap = buf.len()
+    let _ = MetalShim.device_name(engine.handle, mut buf, cap)
+    cstr_to_str(buf)
+}
+
+pub fn info(engine: view MetalEngine) -> ModelInfo needs { MetalShim } fails { MetalError } {
+    let meta = Vec.filled<u32>(5, 0)
+    let bytes = Vec.filled<u64>(2, 0)
+    let rc = MetalShim.info(engine.handle, mut meta, mut bytes)
+    if (rc != 0) {
+        fail MetalError { code: rc, message: "failed to read model info" }
+    }
+    ModelInfo {
+        input_w: meta[0]
+        input_h: meta[1]
+        op_count: meta[2]
+        tensor_count: meta[3]
+        num_slots: meta[4]
+        weights_bytes: bytes[0]
+        arena_bytes: bytes[1]
+    }
+}
+
+priv fn engine_last_error(handle: u64) -> str needs { MetalShim } {
+    let buf = Vec.filled<u8>(512, 0)
+    let cap = buf.len()
+    let _ = MetalShim.last_error(handle, mut buf, cap)
+    cstr_to_str(buf)
+}
+
+pub fn infer(
+    engine: view MetalEngine,
+    src_pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_ch: u32,
+    bg_mode: u32,
+    bg_rgb_packed: u32,
+    bg_rgba: Option<[u8]>,
+    bg_w: u32,
+    bg_h: u32,
+    feather_radius: u32,
+    save_as_keyframe: bool,
+    mut out_rgba: Vec<u8>,
+    mut out_alpha: Vec<u8>,
+    want_rgba: bool,
+    want_alpha: bool,
+) -> f32 needs { MetalShim } fails { MetalError } {
+    let gpu_ms = Vec.filled<f32>(1, 0.0)
+    let kf_flag: u32 = if (save_as_keyframe) { 1 } else { 0 }
+    let r_cap: u64 = if (want_rgba) { out_rgba.len() } else { 0 }
+    let a_cap: u64 = if (want_alpha) { out_alpha.len() } else { 0 }
+    let rc = MetalShim.infer(
+        engine.handle, src_pixels, src_w, src_h, src_ch,
+        bg_mode, bg_rgb_packed, bg_rgba, bg_w, bg_h,
+        feather_radius, kf_flag, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
+    )
+    if (rc != 0) {
+        let msg = engine_last_error(engine.handle)
+        fail MetalError { code: rc, message: if (msg.is_empty()) { "metal infer failed" } else { msg } }
+    }
+    gpu_ms[0]
+}
+
+pub fn video_diff(
+    engine: view MetalEngine,
+    src_pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_ch: u32,
+) -> DiffStats needs { MetalShim } fails { MetalError } {
+    let stats = Vec.filled<f32>(3, 0.0)
+    let gpu_ms = Vec.filled<f32>(1, 0.0)
+    let rc = MetalShim.video_diff(engine.handle, src_pixels, src_w, src_h, src_ch, mut stats, mut gpu_ms)
+    if (rc != 0) {
+        fail MetalError { code: rc, message: "metal video_diff failed" }
+    }
+    DiffStats {
+        mean_abs_diff: stats[0]
+        edge_band_diff: stats[1]
+        max_block_diff: stats[2]
+        gpu_ms: gpu_ms[0]
+    }
+}
+
+pub fn video_delta_refine(
+    engine: view MetalEngine,
+    src_pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    src_ch: u32,
+    bg_mode: u32,
+    bg_rgb_packed: u32,
+    bg_rgba: Option<[u8]>,
+    bg_w: u32,
+    bg_h: u32,
+    feather_radius: u32,
+    mut out_rgba: Vec<u8>,
+    mut out_alpha: Vec<u8>,
+    want_rgba: bool,
+    want_alpha: bool,
+) -> f32 needs { MetalShim } fails { MetalError } {
+    let gpu_ms = Vec.filled<f32>(1, 0.0)
+    let r_cap: u64 = if (want_rgba) { out_rgba.len() } else { 0 }
+    let a_cap: u64 = if (want_alpha) { out_alpha.len() } else { 0 }
+    let rc = MetalShim.video_delta_refine(
+        engine.handle, src_pixels, src_w, src_h, src_ch,
+        bg_mode, bg_rgb_packed, bg_rgba, bg_w, bg_h,
+        feather_radius, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
+    )
+    if (rc != 0) {
+        fail MetalError { code: rc, message: "metal delta_refine failed" }
+    }
+    gpu_ms[0]
+}
+
+pub fn peak_rss_bytes() -> u64 needs { MetalShim } {
+    MetalShim.peak_rss_bytes()
+}
