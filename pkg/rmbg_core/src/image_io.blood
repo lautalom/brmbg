@@ -174,6 +174,28 @@ pub fn encode_png_gray(gray: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError
     }
 }
 
+// Baseline 4:4:4, so flat backgrounds do not pick up colour from the subject. Alpha is
+// ignored: the caller composites first. Fails with PixelLimit above 65535 px per side.
+pub fn encode_jpeg_rgba(rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { ImageError } {
+    let need = checked_pixel_bytes(w, h, 4u64)?
+    if rgba.len() != need {
+        fail ImageError.InvalidDimensions
+    }
+    if w > 65535u32 || h > 65535u32 {
+        fail ImageError.PixelLimit { w, h }
+    }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(need)
+    std.Vec.copy_from_slice(mut buf, 0u64, rgba, 0u64, need)
+    let img = image.Image { w, h, pixels: buf }
+    try {
+        image.jpeg_encode(img, quality)?
+    } catch {
+        image.Error.Malformed => fail ImageError.Malformed
+        image.Error.Unsupported => fail ImageError.Unsupported
+        image.Error.PixelLimit { w: pw, h: ph } => fail ImageError.PixelLimit { w: pw, h: ph }
+    }
+}
+
 // Lossless VP8L. Fails with PixelLimit above 16384 px per side.
 pub fn encode_webp_rgba(rgba: [u8], w: u32, h: u32) -> Vec<u8> fails { ImageError } {
     let need = checked_pixel_bytes(w, h, 4u64)?

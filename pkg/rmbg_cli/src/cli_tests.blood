@@ -128,7 +128,7 @@ test "product flags parse and reject nonsense" {
 
 test "output format and model search order" {
     assert output_format("", "a.WEBP") == "webp"
-    assert output_format("", "a.jpg") == "png"
+    assert output_format("", "a.jpg") == "jpg"
     assert output_format("webp", "-") == "webp"
     let all = model_candidates(.Some("/e/m.rmbg"), .Some("/opt/bin/brmbg"), .Some("/x"), .Some("/home/u"))
     assert all.len() == 3u64
@@ -138,6 +138,67 @@ test "output format and model search order" {
     let fallback = model_candidates(.None, .None, .Some("relative"), .Some("/home/u"))
     assert fallback.len() == 1u64
     assert fallback[0] == "/home/u/.local/share/brmbg/isnet-general-use.fp16.rmbg"
+}
+
+test "jpeg format selection by flag and extension" {
+    assert output_format("", "a.JPG") == "jpg"
+    assert output_format("", "d.v2/a.Jpeg") == "jpg"
+    assert output_format("JPEG", "-") == "jpg"
+    assert output_format("jpg", "") == "jpg"
+    assert output_format("", "a.png") == "png"
+    assert output_format("", "noext") == "png"
+    assert output_format("", "-") == "png"
+    assert has_unknown_extension("a.bmp")
+    assert has_unknown_extension("x/a.TIFF")
+    assert !has_unknown_extension("a.jpg")
+    assert !has_unknown_extension("d.v2/noext")
+    assert !has_unknown_extension("./.hidden")
+    assert !has_unknown_extension("a.")
+    assert !has_unknown_extension("")
+}
+
+test "jpeg flag validation" {
+    provide { std.sys.Host } {
+        let good: Vec<Vec<str>> = [
+            ["--out", "a.jpg", "--bg", "#ffffff"],
+            ["--out", "a.JPEG", "--bg", "blur:4", "--quality", "1"],
+            ["--out", "a.jpg", "--format", "jpeg", "--bg", "bg.png", "--quality", "100"],
+            ["--out", "-", "--format", "jpg", "--bg", "#000000"],
+            ["--out", "a.tmp", "--format", "png"],
+            ["--out", "a.png", "--raw-alpha", "m.webp"],
+        ]
+        for k in 0u64..good.len() {
+            check_output_flags(parse_args(good[k].view_of())?)?
+        }
+        let bad: Vec<Vec<str>> = [
+            ["--out", "a.jpg"],
+            ["--out", "a.jpg", "--bg", "TRANSPARENT"],
+            ["--out", "-", "--format", "jpg"],
+            ["--out", "a.png", "--format", "jpg", "--bg", "#ffffff"],
+            ["--out", "a.jpg", "--format", "png", "--bg", "#ffffff"],
+            ["--out", "a.jpg", "--bg", "#ffffff", "--quality", "0"],
+            ["--out", "a.jpg", "--bg", "#ffffff", "--quality", "101"],
+            ["--out", "a.jpg", "--bg", "#ffffff", "--quality", "high"],
+            ["--out", "a.png", "--quality", "90"],
+            ["--out", "a.bmp"],
+            ["--out", "a.tiff", "--bg", "#ffffff"],
+            ["--out", "a.png", "--raw-alpha", "m.jpg"],
+            ["--out", "a.png", "--raw-alpha", "m.bmp"],
+            ["--in", "c.mp4", "--out", "v.mov", "--quality", "90"],
+            ["--bench", "--quality", "90"],
+            ["--bench", "--format", "jpg"],
+        ]
+        for k in 0u64..bad.len() {
+            let cfg = parse_args(bad[k].view_of())?
+            let rejected = try {
+                check_output_flags(cfg)?
+                false
+            } catch {
+                CliError { .. } => true
+            }
+            assert rejected
+        }
+    }
 }
 
 test "video rate, rotation and aspect helpers" {

@@ -830,3 +830,32 @@ test "webp encode is lossless, including colour under zero alpha" {
     }
     assert limited
 }
+
+test "jpeg encode keeps flat colour and reports the side limit" {
+    let px: Vec<u8> = std.Vec.zeroed_u8(16u64 * 16u64 * 4u64)
+    for i in 0u64..256u64 {
+        px[i * 4u64] = 200u8
+        px[i * 4u64 + 1u64] = 30u8
+        px[i * 4u64 + 2u64] = 90u8
+        px[i * 4u64 + 3u64] = 255u8
+    }
+    let data = encode_jpeg_rgba(px.view_of(), 16u32, 16u32, 92u32)?
+    assert data[0] == 0xFFu8 && data[1] == 0xD8u8
+    let back = decode_rgba(data.view_of(), 0u64)?
+    assert back.w == 16u32 && back.h == 16u32
+    for i in 0u64..back.pixels.len() {
+        let d = back.pixels[i].to_i32() - px[i].to_i32()
+        assert d >= -3 && d <= 3
+    }
+    let wide: Vec<u8> = std.Vec.zeroed_u8(65536u64 * 4u64)
+    let limited = try {
+        let _ = encode_jpeg_rgba(wide.view_of(), 65536u32, 1u32, 92u32)?
+        false
+    } catch {
+        ImageError.PixelLimit { .. } => true
+        ImageError.Malformed => false
+        ImageError.Unsupported => false
+        ImageError.InvalidDimensions => false
+    }
+    assert limited
+}

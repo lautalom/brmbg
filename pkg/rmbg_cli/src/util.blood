@@ -186,10 +186,60 @@ priv fn plan_output_names(names: [str], ext: str) -> Vec<str> {
     out
 }
 
-// "png" or "webp": --format wins, then the output extension, then PNG.
+priv const DEFAULT_JPEG_QUALITY: u32 = 92
+
+// "png", "webp" or "jpg" for a --format value, or "" when it names none of them.
+priv fn format_name(name: str) -> str {
+    let low = lower_ascii(name)
+    if (low == "png" || low == "webp") { return low }
+    if (low == "jpg" || low == "jpeg") { "jpg" } else { "" }
+}
+
+// The format an output path's extension names, or "".
+priv fn path_format(path: str) -> str {
+    let low = lower_ascii(path)
+    if (low.ends_with(".png")) { return "png" }
+    if (low.ends_with(".webp")) { return "webp" }
+    if (low.ends_with(".jpg") || low.ends_with(".jpeg")) { "jpg" } else { "" }
+}
+
+// A dot after the first byte of the file name, followed by something that is no output format.
+priv fn has_unknown_extension(path: str) -> bool {
+    if (!path_format(path).is_empty()) { return false }
+    if std.path.file_name_view(path) is .Some(name) {
+        let i: u64 = 1
+        while (i + 1 < name.len()) {
+            if (name.byte(i) == 46) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+// --format wins, then the output extension, then PNG.
 priv fn output_format(format: str, out_path: str) -> str {
-    if (!format.is_empty()) { return lower_ascii(format) }
-    if (lower_ascii(out_path).ends_with(".webp")) { "webp" } else { "png" }
+    if (!format.is_empty()) { return format_name(format) }
+    let found = path_format(out_path)
+    if (found.is_empty()) { "png" } else { found }
+}
+
+priv fn parse_quality(cfg: Config) -> u32 fails { CliError } {
+    if (cfg.quality.is_empty()) { return DEFAULT_JPEG_QUALITY }
+    let v = parse_u64_flag(cfg.quality, "--quality")?
+    if (v < 1 || v > 100) { fail CliError { message: "--quality must be in 1..=100" } }
+    v.to_u32()
+}
+
+priv fn check_jpeg_flags(cfg: Config, format: str) fails { CliError } {
+    if (format != "jpg") {
+        if (!cfg.quality.is_empty()) { fail CliError { message: "--quality applies to JPEG output only" } }
+        return
+    }
+    let _ = parse_quality(cfg)?
+    let bg = lower_ascii(cfg.bg_arg)
+    if (bg == "" || bg == "transparent") {
+        fail CliError { message: "JPEG has no transparency; add --bg, for example --bg '#ffffff'" }
+    }
 }
 
 priv fn has_product_flags(cfg: Config) -> bool {
@@ -240,22 +290,22 @@ priv fn check_output_flags(cfg: Config) needs { std.sys.Fs } fails { CliError } 
     let product = has_product_flags(cfg)
     let piped = cfg.in_path == "-" || cfg.out_path == "-"
     let format = lower_ascii(cfg.format)
-    if (!format.is_empty() && format != "png" && format != "webp") {
-        fail CliError { message: "--format must be png or webp" }
+    if (!format.is_empty() && format_name(format).is_empty()) {
+        fail CliError { message: "--format must be png, webp or jpg" }
     }
     if (cfg.raw_alpha_path == "-") {
         fail CliError { message: "--raw-alpha needs a file path, not -" }
     }
     if (cfg.bench) {
-        if (product || piped || !format.is_empty()) {
-            fail CliError { message: "--bench does not take product, --format or - options" }
+        if (product || piped || !format.is_empty() || !cfg.quality.is_empty()) {
+            fail CliError { message: "--bench does not take product, --format, --quality or - options" }
         }
         return
     }
     let batch = cfg.in_path != "-" && is_dir(cfg.in_path)
     if (!batch && cfg.in_path != "-" && is_video_path(cfg.in_path)) {
-        if (product || piped || !format.is_empty()) {
-            fail CliError { message: "--trim, --pad, --canvas, --shadow, --format and - apply to images, not video" }
+        if (product || piped || !format.is_empty() || !cfg.quality.is_empty()) {
+            fail CliError { message: "--trim, --pad, --canvas, --shadow, --format, --quality and - apply to images, not video" }
         }
         return
     }
@@ -266,10 +316,18 @@ priv fn check_output_flags(cfg: Config) needs { std.sys.Fs } fails { CliError } 
     if (framed && lower_ascii(cfg.bg_arg).starts_with("blur:")) {
         fail CliError { message: "--bg blur:<r> keeps the source frame; it works with --trim but not --pad, --canvas or --shadow" }
     }
-    if (!batch && !format.is_empty()) {
-        let low = lower_ascii(cfg.out_path)
-        if ((low.ends_with(".png") && format != "png") || (low.ends_with(".webp") && format != "webp")) {
+    if (!batch) {
+        let named = path_format(cfg.out_path)
+        if (!format.is_empty() && !named.is_empty() && named != format_name(format)) {
             fail CliError { message: "--format $format contradicts the extension of --out ${cfg.out_path}" }
         }
+        if (format.is_empty() && has_unknown_extension(cfg.out_path)) {
+            fail CliError { message: "unknown extension in --out ${cfg.out_path}; use .png, .webp or .jpg, or add --format" }
+        }
+        let alpha = cfg.raw_alpha_path
+        if (path_format(alpha) == "jpg" || has_unknown_extension(alpha)) {
+            fail CliError { message: "--raw-alpha writes a lossless mask; give it a .png or .webp name, not $alpha" }
+        }
     }
+    check_jpeg_flags(cfg, output_format(format, if (batch) { "" } else { cfg.out_path }))?
 }
