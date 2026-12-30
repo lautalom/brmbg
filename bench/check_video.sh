@@ -256,7 +256,7 @@ broken() { # name, expected stderr fragment, args...
     code=$?
     if [ "$code" != 0 ] && [[ "$out" == *"$msg"* ]]; then pass "$name"; else fail "$name" "code=$code $(echo "$out" | tail -3 | tr '\n' ' ')"; fi
 }
-half() { head -c $(($(stat -c%s "$1") / 2)) "$1" > "$2"; }
+half() { head -c $(($(wc -c < "$1") / 2)) "$1" > "$2"; }
 gen -i still.mp4 -c copy -movflags +faststart fast.mp4
 gen -i still.mp4 -c copy full.mkv
 half fast.mp4 trunc.mp4
@@ -277,8 +277,10 @@ EOF
 chmod +x fake_enc/ffmpeg fake_dec/ffmpeg
 PATH="$WORK/fake_enc:$PATH" broken "encoder failure at the end fails" "fake encoder: trailer write failed" --in still.mp4 --out bad3.mov
 PATH="$WORK/fake_dec:$PATH" broken "decoder failure midway fails" "fake decoder: died midway" --in still.mp4 --out bad4.mov
-ln -s /dev/full full.mov
-broken "full disk fails with ffmpeg's error" "No space left" --in still.mp4 --out full.mov
+if [ -e /dev/full ]; then # Linux only
+    ln -s /dev/full full.mov
+    broken "full disk fails with ffmpeg's error" "No space left" --in still.mp4 --out full.mov
+fi
 broken "unwritable output fails with ffmpeg's error" "No such file or directory" --in still.mp4 --out missing/dir/out.mov
 
 cd "$ROOT" || exit 2
