@@ -1,0 +1,79 @@
+namespace rmbg.cli
+
+@derive(Show)
+struct CliError {
+    message: str
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_video_path(path: str) -> bool {
+    let lp = lower_ascii(path)
+    lp.ends_with(".mp4") || lp.ends_with(".mov") || lp.ends_with(".webm") || lp.ends_with(".mkv") || lp.ends_with(".avi")
+}
+
+priv fn is_image_name(name: str) -> bool {
+    let ln = lower_ascii(name)
+    ln.ends_with(".jpg") || ln.ends_with(".jpeg") || ln.ends_with(".png")
+}
+
+priv fn stem_of(name: str) -> str {
+    let i = name.len()
+    while (i > 0) {
+        i -= 1
+        if (name.byte(i) == 46) {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn pad3_u64(n: u64) -> str {
+    if (n < 10) { return "00$n" }
+    if (n < 100) { return "0$n" }
+    "$n"
+}
+
+priv fn write_out_line(s: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "stdout write failed" }
+    }
+}
+
+priv fn make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to create dir: $path" }
+    }
+}

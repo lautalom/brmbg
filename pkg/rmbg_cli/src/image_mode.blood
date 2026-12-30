@@ -1,0 +1,156 @@
+namespace rmbg.cli
+
+struct BgSpec {
+    mode: u32
+    rgb_packed: u32
+    rgba: Vec<u8>
+    w: u32
+    h: u32
+}
+
+priv fn hex_nibble(b: u8) -> u32 fails { CliError } {
+    if (b >= 48 && b <= 57) { return (b - 48).to_u32() }
+    if (b >= 65 && b <= 70) { return (b - 55).to_u32() }
+    if (b >= 97 && b <= 102) { return (b - 87).to_u32() }
+    fail CliError { message: "invalid hex digit in --bg color" }
+}
+
+priv fn parse_hex_rgb(s: str) -> u32 fails { CliError } {
+    if (s.len() != 7 || s.byte(0) != 35) {
+        fail CliError { message: "expected #RRGGBB hex color" }
+    }
+    let r = (hex_nibble(s.byte(1))? << 4) | hex_nibble(s.byte(2))?
+    let g = (hex_nibble(s.byte(3))? << 4) | hex_nibble(s.byte(4))?
+    let b = (hex_nibble(s.byte(5))? << 4) | hex_nibble(s.byte(6))?
+    (r << 16) | (g << 8) | b
+}
+
+priv fn parse_blur_radius(s: str) -> u32 fails { CliError } {
+    let rest = s[5..s.len()]
+    let v = try { std.num.parse_u64(rest)? } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid blur radius in --bg $s" }
+        std.Overflow => fail CliError { message: "blur radius out of range in --bg $s" }
+    }
+    if (v < 1 || v > 64) {
+        fail CliError { message: "blur radius must be in 1..=64" }
+    }
+    v.to_u32()
+}
+
+priv fn load_bg(bg_arg: str) -> BgSpec needs { std.sys.Fs } fails { CliError } {
+    let low = lower_ascii(bg_arg)
+    if (low == "" || low == "transparent") {
+        return BgSpec { mode: rmbg.metal.BG_TRANSPARENT, rgb_packed: 0, rgba: [], w: 0, h: 0 }
+    }
+    if (low.starts_with("blur:")) {
+        let radius = parse_blur_radius(low)?
+        return BgSpec { mode: rmbg.metal.BG_BLUR_SOURCE, rgb_packed: radius, rgba: [], w: 0, h: 0 }
+    }
+    if (bg_arg.starts_with("#")) {
+        let rgb = parse_hex_rgb(bg_arg)?
+        return BgSpec { mode: rmbg.metal.BG_SOLID_RGB, rgb_packed: rgb, rgba: [], w: 0, h: 0 }
+    }
+    let data = try { std.sys.Fs.read(bg_arg)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read background image: $bg_arg" }
+    }
+    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
+        e => fail CliError { message: "failed to decode background image: $e" }
+    }
+    BgSpec { mode: rmbg.metal.BG_IMAGE_RGBA, rgb_packed: 0, rgba: img.pixels, w: img.w, h: img.h }
+}
+
+priv fn process_image_file(
+    engine: view rmbg.metal.MetalEngine,
+    cfg: Config,
+    in_path: str,
+    out_path: str,
+    raw_alpha_path: str,
+    bg: view BgSpec,
+    open_ms: f64,
+) -> (u32, u32, f32, f64) needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    let td0 = std.perf.now_ns()
+    let data = try { std.sys.Fs.read(in_path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read image: $in_path" }
+    }
+    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
+        e => fail CliError { message: "failed to decode $in_path: $e" }
+    }
+    let decode_ms = (std.perf.now_ns() - td0).to_f64() / 1000000.0
+    let pix = img.w.to_u64() * img.h.to_u64()
+    let out_rgba = Vec.filled<u8>(pix * 4, 0)
+    let want_alpha = !raw_alpha_path.is_empty()
+    let out_alpha = if (want_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
+    let bg_opt: Option<[u8]> = if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) { .Some(bg.rgba.view_of()) } else { .None }
+    let opts = rmbg.metal.InferOptions {
+        bg_mode: bg.mode
+        bg_rgb_packed: bg.rgb_packed
+        bg_w: bg.w
+        bg_h: bg.h
+        feather_radius: cfg.feather
+        decontaminate: cfg.decontaminate
+        save_as_keyframe: false
+        want_rgba: true
+        want_alpha: want_alpha
+    }
+
+    let t0 = std.perf.now_ns()
+    let gpu_ms = try {
+        rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut out_alpha)?
+    } catch {
+        e => fail CliError { message: "metal infer failed on $in_path: $e" }
+    }
+    let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+
+    let te0 = std.perf.now_ns()
+    let png = try { rmbg.core.encode_png_rgba(out_rgba, img.w, img.h)? } catch {
+        e => fail CliError { message: "png encode failed: $e" }
+    }
+    try { std.sys.Fs.write(out_path, png)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to write $out_path" }
+    }
+    if (want_alpha) {
+        let apng = try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
+            e => fail CliError { message: "alpha png encode failed: $e" }
+        }
+        try { std.sys.Fs.write(raw_alpha_path, apng)? } catch {
+            std.sys.IoError { .. } => fail CliError { message: "failed to write $raw_alpha_path" }
+        }
+    }
+    let encode_ms = (std.perf.now_ns() - te0).to_f64() / 1000000.0
+    if (cfg.stats) {
+        let rss_mb = rmbg.metal.peak_rss_bytes().to_f64() / 1048576.0
+        std.sys.Stdio.eprintln("stats open=${open_ms}ms decode=${decode_ms}ms gpu=${gpu_ms}ms infer_wall=${wall_ms}ms encode=${encode_ms}ms rss=${rss_mb}MiB")
+    }
+    (img.w, img.h, gpu_ms, wall_ms)
+}
+
+priv fn run_batch(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    ensure_dir(cfg.out_path)?
+    if (!cfg.raw_alpha_dir.is_empty()) {
+        ensure_dir(cfg.raw_alpha_dir)?
+    }
+    let entries = try { std.sys.Fs.list(cfg.in_path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to list input dir: ${cfg.in_path}" }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if (is_image_name(e.name)) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for nm in names {
+        let ip = std.path.join(cfg.in_path, nm)
+        let op = std.path.join(cfg.out_path, "${stem_of(nm)}.png")
+        let ap = if (!cfg.raw_alpha_dir.is_empty()) {
+            std.path.join(cfg.raw_alpha_dir, "${stem_of(nm)}.png")
+        } else {
+            ""
+        }
+        let (w, h, gms, wms) = process_image_file(
+            engine, cfg, ip, op, ap, bg, open_ms,
+        )?
+        write_out_line("$nm (${w}x${h}) -> $op gpu=${gms}ms wall=${wms}ms\n")?
+    }
+    0
+}

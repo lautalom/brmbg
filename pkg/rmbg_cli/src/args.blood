@@ -1,0 +1,149 @@
+namespace rmbg.cli
+
+struct Config {
+    model_path: str
+    in_path: str
+    out_path: str
+    bg_arg: str
+    feather: u32
+    decontaminate: bool
+    stats: bool
+    raw_alpha_path: str
+    raw_alpha_dir: str
+    delta_skip: bool
+    motion_thresh: f32
+    edge_thresh: f32
+    cut_thresh: f32
+    keyframe_interval: u64
+    verify_weights: bool
+    bench: bool
+    bench_dir: str
+    bench_video: str
+    video_frames: u64
+    smoke: bool
+    show_help: bool
+}
+
+priv fn default_config() -> Config {
+    Config {
+        model_path: ""
+        in_path: ""
+        out_path: ""
+        bg_arg: "transparent"
+        feather: 0
+        decontaminate: false
+        stats: false
+        raw_alpha_path: ""
+        raw_alpha_dir: ""
+        delta_skip: false
+        motion_thresh: 0.045
+        edge_thresh: 0.065
+        cut_thresh: 0.15
+        keyframe_interval: 15
+        verify_weights: false
+        bench: false
+        bench_dir: ""
+        bench_video: ""
+        video_frames: 0
+        smoke: false
+        show_help: false
+    }
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> u64 fails { CliError } {
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid integer for $flag: $val" }
+        std.Overflow => fail CliError { message: "integer overflow for $flag: $val" }
+    }
+}
+
+priv fn parse_f32_flag(val: str, flag: str) -> f32 fails { CliError } {
+    let v = try { std.num.parse_f64(val)? } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid float for $flag: $val" }
+    }
+    v.to_f32()
+}
+
+priv fn parse_args(args: [str]) -> Config fails { CliError } {
+    let cfg = default_config()
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--help" || a == "-h") {
+            cfg.show_help = true
+            return cfg
+        } else if (a == "--smoke") {
+            cfg.smoke = true
+        } else if (a == "--delta-skip") {
+            cfg.delta_skip = true
+        } else if (a == "--decontaminate") {
+            cfg.decontaminate = true
+        } else if (a == "--stats") {
+            cfg.stats = true
+        } else if (a == "--verify-weights") {
+            cfg.verify_weights = true
+        } else if (a == "--bench") {
+            cfg.bench = true
+        } else if (a == "--model") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --model" } }
+            cfg.model_path = args[i].clone()
+        } else if (a == "--in") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --in" } }
+            cfg.in_path = args[i].clone()
+        } else if (a == "--out") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --out" } }
+            cfg.out_path = args[i].clone()
+        } else if (a == "--bg") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bg" } }
+            cfg.bg_arg = args[i].clone()
+        } else if (a == "--feather") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --feather" } }
+            cfg.feather = parse_u64_flag(args[i], "--feather")?.to_u32()
+        } else if (a == "--raw-alpha") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha" } }
+            cfg.raw_alpha_path = args[i].clone()
+        } else if (a == "--raw-alpha-dir") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha-dir" } }
+            cfg.raw_alpha_dir = args[i].clone()
+        } else if (a == "--motion-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --motion-thresh" } }
+            cfg.motion_thresh = parse_f32_flag(args[i], "--motion-thresh")?
+        } else if (a == "--edge-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --edge-thresh" } }
+            cfg.edge_thresh = parse_f32_flag(args[i], "--edge-thresh")?
+        } else if (a == "--cut-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --cut-thresh" } }
+            cfg.cut_thresh = parse_f32_flag(args[i], "--cut-thresh")?
+        } else if (a == "--keyframe-interval") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --keyframe-interval" } }
+            cfg.keyframe_interval = parse_u64_flag(args[i], "--keyframe-interval")?
+        } else if (a == "--bench-dir") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bench-dir" } }
+            cfg.bench_dir = args[i].clone()
+        } else if (a == "--bench-video") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --bench-video" } }
+            cfg.bench_video = args[i].clone()
+        } else if (a == "--video-frames") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
+            cfg.video_frames = parse_u64_flag(args[i], "--video-frames")?
+        } else {
+            fail CliError { message: "unknown argument: $a" }
+        }
+        i += 1
+    }
+    cfg
+}
