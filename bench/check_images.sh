@@ -191,6 +191,35 @@ ffmpeg -loglevel error -y -loop 1 -i frame.png -frames:v 2 -pix_fmt yuv420p clip
 check "video rejects product options" fails_with "not video" run --in clip.mp4 --out v.mov --trim
 check "video rejects --out -" fails_with "not video" run --in clip.mp4 --out -
 
+# Decontamination only recolors soft pixels, and works on every background.
+cat > soft.py <<'PY'
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+assert a and len(a) == len(b), 'size mismatch'
+assert a[3::4] == b[3::4], 'alpha changed'
+changed = 0
+for i in range(0, len(a), 4):
+    if a[i:i + 3] != b[i:i + 3]:
+        assert 0 < a[i + 3] < 255, 'colour changed at alpha %d' % a[i + 3]
+        changed += 1
+print('soft pixels changed:', changed)
+assert changed > 0
+PY
+decon() {
+    run --in up.jpg --decontaminate --out dc.png || return 1
+    magick up.png -depth 8 rgba:plain.raw && magick dc.png -depth 8 rgba:dc.raw && python3 soft.py plain.raw dc.raw
+}
+check "decontaminate: alpha and solid pixels unchanged" decon
+decon_bg() {
+    run --in up.jpg --bg "$1" --out bg0.png && run --in up.jpg --bg "$1" --decontaminate --out bg1.png || return 1
+    [ "$(dims bg1.png)" = "$size" ] && [ "$(raw bg0.png)" != "$(raw bg1.png)" ]
+}
+magick -size 300x100 xc:'#2040c0' dcbg.png
+for bg in '#e0208a' blur:8 dcbg.png; do
+    check "decontaminate: --bg $bg" decon_bg "$bg"
+done
+check "decontaminate: with --feather" run --in up.jpg --feather 3 --decontaminate --out dcf.png
+
 # Pipes.
 piped() {
     run --in - --out - <up.jpg >pipe.png 2>pipe.err && cmp pipe.png up.png && grep -q ' -> - ' pipe.err

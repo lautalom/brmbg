@@ -146,6 +146,10 @@ typedef struct {
     uint64_t alpha, src, bg, out_rgba;
     uint32_t prob_w, prob_h, dst_w, dst_h, src_ch;
     uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha, stretch;
+    uint64_t level;
+    uint32_t lw, lh;
+    uint64_t near;
+    uint32_t nw, nh, near_px;
 } PcApplyComp;
 typedef struct {
     uint64_t src, luma;
@@ -185,6 +189,11 @@ typedef struct {
     uint64_t ab, gate;
     float max_px_inv;
 } PcCompositeRefine;
+typedef struct {
+    uint64_t alpha, src, level;
+    uint32_t w, h, src_ch, lw, lh;
+} PcDeconSeed;
+typedef struct { uint64_t in0, out0; uint32_t in_w, in_h, out_w, out_h; } PcDeconStep;
 
 _Static_assert(sizeof(PcSmoke) <= PUSH_BYTES, "PcSmoke");
 _Static_assert(sizeof(PcPreprocess) <= PUSH_BYTES, "PcPreprocess");
@@ -207,6 +216,8 @@ _Static_assert(sizeof(PcRefineDown) <= PUSH_BYTES, "PcRefineDown");
 _Static_assert(sizeof(PcRefineStep) <= PUSH_BYTES, "PcRefineStep");
 _Static_assert(sizeof(PcRefineFit) <= PUSH_BYTES, "PcRefineFit");
 _Static_assert(sizeof(PcCompositeRefine) <= PUSH_BYTES, "PcCompositeRefine");
+_Static_assert(sizeof(PcDeconSeed) <= PUSH_BYTES, "PcDeconSeed");
+_Static_assert(sizeof(PcDeconStep) <= PUSH_BYTES, "PcDeconStep");
 
 // Embedded SPIR-V modules
 #define SPV_DECL(name) \
@@ -318,6 +329,15 @@ static const uint32_t CODE_refine_mean[] = {
 static const uint32_t CODE_stretch_composite_refine[] = {
 #include "spirv/stretch_composite_refine.inc"
 };
+static const uint32_t CODE_decon_seed[] = {
+#include "spirv/decon_seed.inc"
+};
+static const uint32_t CODE_decon_reduce[] = {
+#include "spirv/decon_reduce.inc"
+};
+static const uint32_t CODE_decon_fill[] = {
+#include "spirv/decon_fill.inc"
+};
 
 enum PipeId {
     P_FP16_ADD = 0,
@@ -351,6 +371,9 @@ enum PipeId {
     P_REFINE_FIT,
     P_REFINE_MEAN,
     P_COMPOSITE_REFINE,
+    P_DECON_SEED,
+    P_DECON_REDUCE,
+    P_DECON_FILL,
     P_COUNT
 };
 
@@ -393,6 +416,9 @@ static const KernelSpec BASE_KERNELS[P_COUNT] = {
     KSPEC(refine_fit),
     KSPEC(refine_mean),
     KSPEC(stretch_composite_refine),
+    KSPEC(decon_seed),
+    KSPEC(decon_reduce),
+    KSPEC(decon_fill),
 };
 
 #define VK_FUNCS(F) \
@@ -497,6 +523,7 @@ struct RmbgMetalEngine {
     VkBuf tmp_alpha_dev;
     VkBuf lanczos_tmp_dev;
     VkBuf refine_dev;
+    VkBuf decon_dev;
     VkBuf blur_tmp_dev;
     VkBuf blur_dst_dev;
 
@@ -754,6 +781,7 @@ static void destroy_vk(struct RmbgMetalEngine *e) {
         free_buf(e, &e->tmp_alpha_dev);
         free_buf(e, &e->lanczos_tmp_dev);
         free_buf(e, &e->refine_dev);
+        free_buf(e, &e->decon_dev);
         free_buf(e, &e->blur_tmp_dev);
         free_buf(e, &e->blur_dst_dev);
         free_buf(e, &e->q_cur);
@@ -1481,6 +1509,67 @@ static void record_refine(
     *out_gate = q;
 }
 
+// The decontamination pyramid: level 0 is a quarter of the frame, each next one half of that,
+// down to 1x1, at 32 bytes per texel. decon_dev holds them back to back.
+#define DECON_MAX_LEVELS 32
+typedef struct {
+    int count;
+    uint32_t w[DECON_MAX_LEVELS], h[DECON_MAX_LEVELS];
+    uint64_t off[DECON_MAX_LEVELS], bytes;
+} DeconLevels;
+
+static DeconLevels decon_levels(uint32_t src_w, uint32_t src_h) {
+    DeconLevels l = {0};
+    uint32_t w = div_up(src_w, 4u), h = div_up(src_h, 4u);
+    for (;;) {
+        l.w[l.count] = w;
+        l.h[l.count] = h;
+        l.off[l.count++] = l.bytes;
+        l.bytes += (uint64_t)w * h * 32u;
+        if ((w == 1u && h == 1u) || l.count == DECON_MAX_LEVELS) return l;
+        w = div_up(w, 2u);
+        h = div_up(h, 2u);
+    }
+}
+
+// The level whose texels are about 1/24 of the long side. Its weights say how much
+// near-solid foreground is around.
+static int decon_near_level(const DeconLevels *l, uint32_t src_w, uint32_t src_h) {
+    uint32_t long_side = src_w > src_h ? src_w : src_h;
+    int i = 0;
+    while (i + 1 < l->count && (8ull << i) * 24u <= long_side) i++;
+    return i;
+}
+
+static void decon_apply_args(const struct RmbgMetalEngine *e, const DeconLevels *l, PcApplyComp *ac) {
+    int n = decon_near_level(l, ac->dst_w, ac->dst_h);
+    ac->level = e->decon_dev.addr;
+    ac->lw = l->w[0];
+    ac->lh = l->h[0];
+    ac->near = e->decon_dev.addr + l->off[n];
+    ac->nw = l->w[n];
+    ac->nh = l->h[n];
+    ac->near_px = 4u << n;
+}
+
+// Leaves the filled finest level at decon_dev offset 0.
+static void record_decontaminate(struct RmbgMetalEngine *e, const DeconLevels *l, uint32_t src_w, uint32_t src_h, uint32_t src_ch) {
+    uint64_t base = e->decon_dev.addr;
+    PcDeconSeed sp = { e->out_alpha_dev.addr, e->src_dev.addr, base, src_w, src_h, src_ch, l->w[0], l->h[0] };
+    barrier_compute(e);
+    dispatch(e, P_DECON_SEED, &sp, sizeof(sp), div_up(l->w[0], 16u), div_up(l->h[0], 16u), 1u);
+    for (int i = 1; i < l->count; i++) {
+        PcDeconStep rp = { base + l->off[i - 1], base + l->off[i], l->w[i - 1], l->h[i - 1], l->w[i], l->h[i] };
+        barrier_compute(e);
+        dispatch(e, P_DECON_REDUCE, &rp, sizeof(rp), div_up(l->w[i], 16u), div_up(l->h[i], 16u), 1u);
+    }
+    for (int i = l->count - 2; i >= 0; i--) {
+        PcDeconStep fp = { base + l->off[i + 1], base + l->off[i], l->w[i + 1], l->h[i + 1], l->w[i], l->h[i] };
+        barrier_compute(e);
+        dispatch(e, P_DECON_FILL, &fp, sizeof(fp), div_up(l->w[i], 16u), div_up(l->h[i], 16u), 1u);
+    }
+}
+
 static bool temporal_ensure(struct RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
     if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
         e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
@@ -1636,6 +1725,11 @@ int32_t rmbg_metal_infer(
             !ensure_dev_buf(e, &e->blur_dst_dev, rgba_bytes)) {
             return -23;
         }
+    }
+    DeconLevels decon = decon_levels(src_w, src_h);
+    if (do_decon && !ensure_dev_buf(e, &e->decon_dev, decon.bytes)) {
+        set_err(e->last_err, sizeof(e->last_err), "failed allocating decontamination buffer");
+        return -2;
     }
     if (save_as_keyframe) {
         if (!ensure_dev_buf(e, &e->key_src_dev, src_bytes) ||
@@ -1818,6 +1912,9 @@ int32_t rmbg_metal_infer(
         temporal_advance(e, save_as_keyframe != 0u, false);
     }
 
+    // Before feathering: the unfeathered alpha says which pixels are pure.
+    if (do_decon) record_decontaminate(e, &decon, src_w, src_h, src_ch);
+
     if (feather_radius > 0u) {
         PcFeather fp = { e->out_alpha_dev.addr, e->tmp_alpha_dev.addr, src_w, src_h, feather_radius };
         barrier_compute(e);
@@ -1841,6 +1938,7 @@ int32_t rmbg_metal_infer(
             .bg_w = eff_bg_w, .bg_h = eff_bg_h,
             .write_rgba = 1u, .write_alpha = 0u, .stretch = do_decon,
         };
+        if (do_decon) decon_apply_args(e, &decon, &ac);
         dispatch(e, P_APPLY_COMP, &ac, sizeof(ac), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
     }
 
@@ -1968,6 +2066,8 @@ int32_t rmbg_metal_video_delta_refine(
             return -23;
         }
     }
+    DeconLevels decon = decon_levels(src_w, src_h);
+    if (do_decon && !ensure_dev_buf(e, &e->decon_dev, decon.bytes)) return -4;
 
     memcpy(e->src_host.mapped, src_pixels, src_bytes);
     if (bg_bytes > 0) memcpy(e->bg_host.mapped, bg_rgba, bg_bytes);
@@ -2018,6 +2118,9 @@ int32_t rmbg_metal_video_delta_refine(
     temporal_smooth(e);
     temporal_advance(e, false, true);
 
+    // Before feathering: the unfeathered alpha says which pixels are pure.
+    if (do_decon) record_decontaminate(e, &decon, src_w, src_h, src_ch);
+
     if (feather_radius > 0u) {
         PcFeather fp = { e->out_alpha_dev.addr, e->tmp_alpha_dev.addr, src_w, src_h, feather_radius };
         barrier_compute(e);
@@ -2041,6 +2144,7 @@ int32_t rmbg_metal_video_delta_refine(
             .bg_w = eff_bg_w, .bg_h = eff_bg_h,
             .write_rgba = 1u, .write_alpha = 0u, .stretch = do_decon,
         };
+        if (do_decon) decon_apply_args(e, &decon, &ac);
         dispatch(e, P_APPLY_COMP, &ac, sizeof(ac), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
     }
 

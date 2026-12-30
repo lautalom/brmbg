@@ -22,7 +22,8 @@ for kernel in \
     feather_h feather_v apply_composite \
     temporal_luma temporal_motion temporal_compose \
     temporal_stats temporal_warp temporal_smooth \
-    refine_down refine_color refine_fit refine_mean stretch_composite_refine; do
+    refine_down refine_color refine_fit refine_mean stretch_composite_refine \
+    decon_seed decon_reduce decon_fill; do
     compile "$kernel" -O -D"${kernel^^}" &
 done
 
