@@ -961,7 +961,11 @@ test "region matte keeps only the rectangle" {
     assert m[1 * 6 + 2] == 0u8
     assert m[4 * 6 + 4] == 0u8
     let all = Vec.filled<u8>(36, 7)
-    clear_outside(mut all, 6, keep)
+    copy_outside(mut all, Vec.filled<u8>(36, 0).view_of(), 6, 1, keep)
     assert all[2 * 6 + 3] == 7u8
     assert all[2 * 6 + 4] == 0u8
+    let pairs = Vec.filled<u8>(72, 7)
+    copy_outside(mut pairs, Vec.filled<u8>(72, 3).view_of(), 6, 2, keep)
+    assert pairs[(3 * 6 + 3) * 2 + 1] == 7u8
+    assert pairs[(3 * 6 + 4) * 2] == 3u8
 }

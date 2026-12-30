@@ -239,15 +239,17 @@ pub fn region_matte(w: u32, h: u32, crop: Box, keep: Box, part: [u8]) -> Vec<u8>
     out
 }
 
-// Zeroes a full-size matte outside `keep`.
-pub fn clear_outside(mut alpha: Vec<u8>, w: u32, keep: Box) {
+// Overwrites a full-size image of `ch` channels with `from` everywhere outside `keep`.
+pub fn copy_outside(mut img: Vec<u8>, from: [u8], w: u32, ch: u64, keep: Box) {
     let stride = w.to_u64()
-    for i in 0u64..alpha.len() {
+    for i in 0u64..img.len() / ch {
         let x = i % stride
         let y = i / stride
         if x < keep.x.to_u64() || x >= (keep.x + keep.w).to_u64()
             || y < keep.y.to_u64() || y >= (keep.y + keep.h).to_u64() {
-            alpha[i] = 0u8
+            for c in i * ch..(i + 1u64) * ch {
+                img[c] = from[c]
+            }
         }
     }
 }

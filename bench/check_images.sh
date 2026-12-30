@@ -254,6 +254,35 @@ check "jpeg: over 65535 px is a clear error" jpeg_limit
 check "video rejects --quality" fails_with "not video" run --in clip.mp4 --out v.mov --quality 90
 check "bench rejects --quality" fails_with "--bench does not take" run --bench --quality 90
 
+# Decontamination only recolors soft pixels, and works on every background.
+cat > soft.py <<'PY'
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+assert a and len(a) == len(b), 'size mismatch'
+assert a[3::4] == b[3::4], 'alpha changed'
+changed = 0
+for i in range(0, len(a), 4):
+    if a[i:i + 3] != b[i:i + 3]:
+        assert 0 < a[i + 3] < 255, 'colour changed at alpha %d' % a[i + 3]
+        changed += 1
+print('soft pixels changed:', changed)
+assert changed > 0
+PY
+decon() {
+    run --in up.jpg --decontaminate --out dc.png || return 1
+    magick up.png -depth 8 rgba:plain.raw && magick dc.png -depth 8 rgba:dc.raw && python3 soft.py plain.raw dc.raw
+}
+check "decontaminate: alpha and solid pixels unchanged" decon
+decon_bg() {
+    run --in up.jpg --bg "$1" --out bg0.png && run --in up.jpg --bg "$1" --decontaminate --out bg1.png || return 1
+    [ "$(dims bg1.png)" = "$size" ] && [ "$(raw bg0.png)" != "$(raw bg1.png)" ]
+}
+magick -size 300x100 xc:'#2040c0' dcbg.png
+for bg in '#e0208a' blur:8 dcbg.png; do
+    check "decontaminate: --bg $bg" decon_bg "$bg"
+done
+check "decontaminate: with --feather" run --in up.jpg --feather 3 --decontaminate --out dcf.png
+
 # Pipes.
 piped() {
     run --in - --out - <up.jpg >pipe.png 2>pipe.err && cmp pipe.png up.png && grep -q ' -> - ' pipe.err
@@ -308,7 +337,9 @@ region_feather() {
 }
 check "region: --feather does not spread past the rectangle" region_feather
 region_full() {
-    run --in up.jpg --region "0,0,${size%x*},${size#*x}" --out rw.png && cmp rw.png up.png
+    local all="0,0,${size%x*},${size#*x}" fx="--bg blur:9 --feather 2 --decontaminate"
+    run --in up.jpg --region "$all" --out rw.png && cmp rw.png up.png &&
+        run --in up.jpg $fx --out fx.png && run --in up.jpg --region "$all" $fx --out rfx.png && cmp fx.png rfx.png
 }
 check "region: the whole image is byte-identical to no --region" region_full
 region_clip() { run --in pair.png --region -100,-100,690,810 --out rc.png 2>rc.err && grep -q 'clipped to 0,0,590,710' rc.err && above "$(opaque_in rc.png 260x180+300+500)" 0.2; }

@@ -139,6 +139,18 @@ typedef struct {
 } FeatherParams;
 
 typedef struct {
+    uint32_t w, h, src_ch, lw, lh;
+} DeconSeedParams;
+
+typedef struct {
+    uint32_t in_w, in_h, out_w, out_h;
+} DeconStepParams;
+
+typedef struct {
+    uint32_t lw, lh, nw, nh, near_px;
+} DeconApplyParams;
+
+typedef struct {
     uint32_t src_w, src_h, src_ch, qw, qh;
 } LumaParams;
 
@@ -1160,12 +1172,121 @@ static const char *kMetalSource =
 "    out_a[gid.y * p.w + gid.x] = uchar((sum + cnt/2u) / cnt);\n"
 "}\n"
 "\n"
+"// Colour decontamination, ported from kernels.comp. Texel i of a pyramid level is\n"
+"// c[2i] = (fg, weight), c[2i+1] = (bg, weight).\n"
+"#define DECON_PURE_LO 0.8f\n"
+"#define DECON_PURE_SPAN 0.18f\n"
+"#define DECON_WEAK_WEIGHT 1e-3f\n"
+"#define DECON_CONF_GAIN 2.0f\n"
+"#define DECON_COLOR_REG 0.01f\n"
+"#define DECON_GATE_LO 0.02f\n"
+"#define DECON_GATE_HI 0.25f\n"
+"#define DECON_COLOR_TRUST 0.9f\n"
+"#define DECON_SOLID_NEAR 0.05f\n"
+"#define DECON_PRIOR 0.05f\n"
+"\n"
+"struct DeconSeedParams { uint w, h, src_ch, lw, lh; };\n"
+"struct DeconStepParams { uint in_w, in_h, out_w, out_h; };\n"
+"struct DeconApplyParams { uint lw, lh, nw, nh, near_px; };\n"
+"\n"
+"inline void decon_sample(device const float4 *c, uint w, uint h, float2 p, thread float3 &f, thread float3 &b) {\n"
+"    p = clamp(p, float2(0.0f), float2(float(w - 1u), float(h - 1u)));\n"
+"    uint x0 = uint(p.x), y0 = uint(p.y);\n"
+"    uint x1 = min(x0 + 1u, w - 1u), y1 = min(y0 + 1u, h - 1u);\n"
+"    float2 t = p - float2(float(x0), float(y0));\n"
+"    uint i00 = (y0 * w + x0) * 2u, i01 = (y0 * w + x1) * 2u;\n"
+"    uint i10 = (y1 * w + x0) * 2u, i11 = (y1 * w + x1) * 2u;\n"
+"    f = mix(mix(c[i00].xyz, c[i01].xyz, t.x), mix(c[i10].xyz, c[i11].xyz, t.x), t.y);\n"
+"    b = mix(mix(c[i00 + 1u].xyz, c[i01 + 1u].xyz, t.x), mix(c[i10 + 1u].xyz, c[i11 + 1u].xyz, t.x), t.y);\n"
+"}\n"
+"\n"
+"inline float decon_solid_near(device const float4 *c, uint w, uint h, float2 p) {\n"
+"    p = clamp(p, float2(0.0f), float2(float(w - 1u), float(h - 1u)));\n"
+"    uint x0 = uint(p.x), y0 = uint(p.y);\n"
+"    uint x1 = min(x0 + 1u, w - 1u), y1 = min(y0 + 1u, h - 1u);\n"
+"    float2 t = p - float2(float(x0), float(y0));\n"
+"    return mix(mix(c[(y0 * w + x0) * 2u].w, c[(y0 * w + x1) * 2u].w, t.x),\n"
+"               mix(c[(y1 * w + x0) * 2u].w, c[(y1 * w + x1) * 2u].w, t.x), t.y);\n"
+"}\n"
+"\n"
+"inline float decon_weight(float a) {\n"
+"    float a2 = a * a, a4 = a2 * a2;\n"
+"    return clamp((a - DECON_PURE_LO) / DECON_PURE_SPAN, 0.0f, 1.0f) + DECON_WEAK_WEIGHT * a4 * a4;\n"
+"}\n"
+"\n"
+"kernel void decon_seed(\n"
+"    device const uchar *A [[buffer(0)]],\n"
+"    device const uchar *S [[buffer(1)]],\n"
+"    device float4 *L [[buffer(2)]],\n"
+"    constant DeconSeedParams &pc [[buffer(3)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= pc.lw || gid.y >= pc.lh) return;\n"
+"    float3 sf = float3(0.0f), sb = float3(0.0f);\n"
+"    float wf = 0.0f, wb = 0.0f;\n"
+"    for (uint dy = 0u; dy < 4u; dy++) {\n"
+"        uint y = min(gid.y * 4u + dy, pc.h - 1u);\n"
+"        for (uint dx = 0u; dx < 4u; dx++) {\n"
+"            uint idx = y * pc.w + min(gid.x * 4u + dx, pc.w - 1u);\n"
+"            uint off = idx * pc.src_ch;\n"
+"            float3 c = float3(float(S[off]), float(S[off + 1u]), float(S[off + 2u])) * (1.0f / 255.0f);\n"
+"            float a = float(A[idx]) * (1.0f / 255.0f);\n"
+"            float f = decon_weight(a), b = decon_weight(1.0f - a);\n"
+"            sf += f * c;\n"
+"            sb += b * c;\n"
+"            wf += f;\n"
+"            wb += b;\n"
+"        }\n"
+"    }\n"
+"    uint o = (gid.y * pc.lw + gid.x) * 2u;\n"
+"    L[o] = float4(wf > 0.0f ? sf / wf : float3(0.0f), wf * (1.0f / 16.0f));\n"
+"    L[o + 1u] = float4(wb > 0.0f ? sb / wb : float3(0.0f), wb * (1.0f / 16.0f));\n"
+"}\n"
+"\n"
+"kernel void decon_reduce(\n"
+"    device const float4 *F [[buffer(0)]],\n"
+"    device float4 *C [[buffer(1)]],\n"
+"    constant DeconStepParams &pc [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= pc.out_w || gid.y >= pc.out_h) return;\n"
+"    uint o = (gid.y * pc.out_w + gid.x) * 2u;\n"
+"    for (uint k = 0u; k < 2u; k++) {\n"
+"        float3 s = float3(0.0f);\n"
+"        float w = 0.0f;\n"
+"        for (uint dy = 0u; dy < 2u; dy++) {\n"
+"            for (uint dx = 0u; dx < 2u; dx++) {\n"
+"                uint i = min(gid.y * 2u + dy, pc.in_h - 1u) * pc.in_w + min(gid.x * 2u + dx, pc.in_w - 1u);\n"
+"                float4 v = F[i * 2u + k];\n"
+"                s += v.w * v.xyz;\n"
+"                w += v.w;\n"
+"            }\n"
+"        }\n"
+"        C[o + k] = float4(w > 0.0f ? s / w : float3(0.0f), w * 0.25f);\n"
+"    }\n"
+"}\n"
+"\n"
+"kernel void decon_fill(\n"
+"    device const float4 *C [[buffer(0)]],\n"
+"    device float4 *F [[buffer(1)]],\n"
+"    constant DeconStepParams &pc [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= pc.out_w || gid.y >= pc.out_h) return;\n"
+"    float3 cf, cb;\n"
+"    decon_sample(C, pc.in_w, pc.in_h, (float2(gid) + 0.5f) * 0.5f - 0.5f, cf, cb);\n"
+"    uint o = (gid.y * pc.out_w + gid.x) * 2u;\n"
+"    float4 f = F[o], b = F[o + 1u];\n"
+"    F[o] = float4(mix(cf, f.xyz, clamp(f.w * DECON_CONF_GAIN, 0.0f, 1.0f)), f.w);\n"
+"    F[o + 1u] = float4(mix(cb, b.xyz, clamp(b.w * DECON_CONF_GAIN, 0.0f, 1.0f)), b.w);\n"
+"}\n"
+"\n"
 "kernel void apply_alpha_composite_rgba(\n"
 "    device const uchar *alpha [[buffer(0)]],\n"
 "    device const uchar *src [[buffer(1)]],\n"
 "    device const uchar *bg [[buffer(2)]],\n"
 "    device uchar *out_rgba [[buffer(3)]],\n"
 "    constant CompositeParams &p [[buffer(4)]],\n"
+"    constant DeconApplyParams &d [[buffer(5)]],\n"
+"    device const float4 *level [[buffer(6)]],\n"
+"    device const float4 *near_level [[buffer(7)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
 "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
 "    uint idx = gid.y * p.dst_w + gid.x;\n"
@@ -1173,34 +1294,23 @@ static const char *kMetalSource =
 "    uint s_off = idx * p.src_ch;\n"
 "    uint o_off = idx * 4u;\n"
 "    float fr = float(src[s_off]), fg = float(src[s_off + 1u]), fb = float(src[s_off + 2u]);\n"
-"    if (p.stretch != 0u && au > 4u && au < 246u) {\n"
-"        float fr_sum = 0.0f, fg_sum = 0.0f, fb_sum = 0.0f, wsum = 0.0f;\n"
-"        int ih = int(p.dst_h), iw = int(p.dst_w);\n"
-"        for (int dy = -4; dy <= 4; dy += 2) {\n"
-"            int y = int(gid.y) + dy;\n"
-"            if (y < 0 || y >= ih) continue;\n"
-"            for (int dx = -4; dx <= 4; dx += 2) {\n"
-"                int x = int(gid.x) + dx;\n"
-"                if (x < 0 || x >= iw) continue;\n"
-"                uint nidx = uint(y) * p.dst_w + uint(x);\n"
-"                uchar na = alpha[nidx];\n"
-"                if (na >= 235u) {\n"
-"                    float w = 1.0f / (1.0f + float(dx*dx + dy*dy) * 0.08f);\n"
-"                    uint noff = nidx * p.src_ch;\n"
-"                    fr_sum += w * float(src[noff]);\n"
-"                    fg_sum += w * float(src[noff+1u]);\n"
-"                    fb_sum += w * float(src[noff+2u]);\n"
-"                    wsum += w;\n"
-"                }\n"
-"            }\n"
-"        }\n"
-"        if (wsum > 0.0f) {\n"
-"            float inv_w = 1.0f / wsum;\n"
-"            float blend = clamp((1.0f - float(au) * (1.0f / 255.0f)) * 0.85f, 0.0f, 0.85f);\n"
-"            fr += (fr_sum * inv_w - fr) * blend;\n"
-"            fg += (fg_sum * inv_w - fg) * blend;\n"
-"            fb += (fb_sum * inv_w - fb) * blend;\n"
-"        }\n"
+"    if (p.stretch != 0u && au > 0u && au < 255u) {\n"
+"        float3 f0, b0;\n"
+"        decon_sample(level, d.lw, d.lh, (float2(gid) + 0.5f) * 0.25f - 0.5f, f0, b0);\n"
+"        float3 c = float3(fr, fg, fb) * (1.0f / 255.0f);\n"
+"        float a = float(au) * (1.0f / 255.0f);\n"
+"        // Trust the colour over alpha only next to a solid subject (see kernels.comp).\n"
+"        float3 dir = f0 - b0;\n"
+"        float t = clamp((dot(c - b0, dir) + DECON_COLOR_REG * a) / (dot(dir, dir) + DECON_COLOR_REG), 0.0f, 1.0f);\n"
+"        float solid = decon_solid_near(near_level, d.nw, d.nh, (float2(gid) + 0.5f) / float(d.near_px) - 0.5f);\n"
+"        float trust = DECON_COLOR_TRUST * smoothstep(0.0f, DECON_SOLID_NEAR, solid);\n"
+"        float ae = a + (t - a) * smoothstep(DECON_GATE_LO, DECON_GATE_HI, fabs(t - a)) * trust;\n"
+"        float3 miss = c - ae * f0 - (1.0f - ae) * b0;\n"
+"        float gain = ae / (ae * ae + (1.0f - ae) * (1.0f - ae) + DECON_PRIOR);\n"
+"        float3 out_f = clamp(f0 + gain * miss, 0.0f, 1.0f) * 255.0f;\n"
+"        fr = out_f.x;\n"
+"        fg = out_f.y;\n"
+"        fb = out_f.z;\n"
 "    }\n"
 "    if (p.bg_mode == 0u) {\n"
 "        out_rgba[o_off]   = uchar(clamp(rint(fr), 0.0f, 255.0f));\n"
@@ -1672,6 +1782,8 @@ struct RmbgMetalEngine {
     size_t blur_dst_cap;
     id<MTLBuffer> refine_buf;
     size_t refine_cap;
+    id<MTLBuffer> decon_buf;
+    size_t decon_cap;
 
     // Temporal keyframe cache
     id<MTLBuffer> q_cur_buf, q_prev_buf, motion_buf, field_cur_buf, field_prev_buf;
@@ -1714,6 +1826,7 @@ struct RmbgMetalEngine {
     id<MTLComputePipelineState> pso_refine_fit;
     id<MTLComputePipelineState> pso_refine_mean;
     id<MTLComputePipelineState> pso_composite_refine;
+    id<MTLComputePipelineState> pso_decon_seed, pso_decon_reduce, pso_decon_fill;
 
     char last_err[512];
 };
@@ -2025,6 +2138,12 @@ int32_t rmbg_metal_open(
         if (!eng->pso_refine_mean) goto pso_fail;
         eng->pso_composite_refine = make_pso(dev, lib, @"stretch_and_composite_refine_rgba", perr, sizeof(perr));
         if (!eng->pso_composite_refine) goto pso_fail;
+        eng->pso_decon_seed = make_pso(dev, lib, @"decon_seed", perr, sizeof(perr));
+        if (!eng->pso_decon_seed) goto pso_fail;
+        eng->pso_decon_reduce = make_pso(dev, lib, @"decon_reduce", perr, sizeof(perr));
+        if (!eng->pso_decon_reduce) goto pso_fail;
+        eng->pso_decon_fill = make_pso(dev, lib, @"decon_fill", perr, sizeof(perr));
+        if (!eng->pso_decon_fill) goto pso_fail;
 
         *out_handle = (uint64_t)(uintptr_t)eng;
         return 0;
@@ -2063,6 +2182,7 @@ void rmbg_metal_close(uint64_t handle) {
         eng->prev_src_buf = nil;
         eng->prev_alpha_buf = nil;
         eng->refine_buf = nil;
+        eng->decon_buf = nil;
         eng->key_src_buf = nil;
         eng->key_alpha_buf = nil;
         free(eng->slots);
@@ -2119,6 +2239,77 @@ int32_t rmbg_metal_last_error(uint64_t handle, uint8_t *out_buf, size_t out_cap)
 
 static uint32_t quarter(uint32_t v) { return v >= 4u ? v / 4u : 1u; }
 static uint32_t blocks(uint32_t v) { return (v + 15u) / 16u; }
+
+// The decontamination pyramid: level 0 is a quarter of the frame, each next one half of that,
+// down to 1x1, at 32 bytes per texel. decon_buf holds them back to back.
+#define DECON_MAX_LEVELS 32
+typedef struct {
+    int count;
+    uint32_t w[DECON_MAX_LEVELS], h[DECON_MAX_LEVELS];
+    uint64_t off[DECON_MAX_LEVELS], bytes;
+} DeconLevels;
+
+static DeconLevels decon_levels(uint32_t src_w, uint32_t src_h) {
+    DeconLevels l = {0};
+    uint32_t w = (src_w + 3u) / 4u, h = (src_h + 3u) / 4u;
+    for (;;) {
+        l.w[l.count] = w;
+        l.h[l.count] = h;
+        l.off[l.count++] = l.bytes;
+        l.bytes += (uint64_t)w * h * 32u;
+        if ((w == 1u && h == 1u) || l.count == DECON_MAX_LEVELS) return l;
+        w = (w + 1u) / 2u;
+        h = (h + 1u) / 2u;
+    }
+}
+
+static void decon_dispatch(id<MTLComputeCommandEncoder> enc, uint32_t w, uint32_t h) {
+    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+}
+
+// Leaves the filled finest level at decon_buf offset 0.
+static void encode_decontaminate(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, const DeconLevels *l,
+                                 id<MTLBuffer> src, id<MTLBuffer> alpha, uint32_t src_w, uint32_t src_h, uint32_t src_ch) {
+    DeconSeedParams sp = {src_w, src_h, src_ch, l->w[0], l->h[0]};
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:e->pso_decon_seed];
+    [enc setBuffer:alpha offset:0 atIndex:0];
+    [enc setBuffer:src offset:0 atIndex:1];
+    [enc setBuffer:e->decon_buf offset:0 atIndex:2];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+    decon_dispatch(enc, l->w[0], l->h[0]);
+    for (int i = 1; i < l->count; i++) {
+        DeconStepParams rp = {l->w[i - 1], l->h[i - 1], l->w[i], l->h[i]};
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:e->pso_decon_reduce];
+        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i - 1] atIndex:0];
+        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i] atIndex:1];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+        decon_dispatch(enc, l->w[i], l->h[i]);
+    }
+    for (int i = l->count - 2; i >= 0; i--) {
+        DeconStepParams fp = {l->w[i + 1], l->h[i + 1], l->w[i], l->h[i]};
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:e->pso_decon_fill];
+        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i + 1] atIndex:0];
+        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i] atIndex:1];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+        decon_dispatch(enc, l->w[i], l->h[i]);
+    }
+}
+
+// Binds apply_alpha_composite_rgba's buffers 5..7. The near level is the one whose texels are
+// about 1/24 of the long side. Without decontamination they only have to be bound.
+static void decon_bind_apply(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, const DeconLevels *l,
+                             uint32_t src_w, uint32_t src_h, bool on) {
+    uint32_t long_side = src_w > src_h ? src_w : src_h;
+    int n = 0;
+    while (n + 1 < l->count && (8ull << n) * 24u <= long_side) n++;
+    DeconApplyParams ap = {l->w[0], l->h[0], l->w[n], l->h[n], 4u << n};
+    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+    [enc setBuffer:on ? e->decon_buf : e->minmax_buf offset:0 atIndex:6];
+    [enc setBuffer:on ? e->decon_buf : e->minmax_buf offset:on ? (NSUInteger)l->off[n] : 0 atIndex:7];
+}
 
 static bool temporal_ensure(RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
     if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
@@ -2298,6 +2489,11 @@ int32_t rmbg_metal_infer(
                 set_err(eng->last_err, sizeof(eng->last_err), "failed allocating edge refinement buffer");
                 return -2;
             }
+        }
+        DeconLevels decon = decon_levels(src_w, src_h);
+        if (do_decon && !ensure_private_buf(eng->device, &eng->decon_buf, &eng->decon_cap, (size_t)decon.bytes)) {
+            set_err(eng->last_err, sizeof(eng->last_err), "failed allocating decontamination buffer");
+            return -2;
         }
         if (save_as_keyframe &&
             (!ensure_shared_buf(eng->device, &eng->key_src_buf, &eng->key_src_cap, src_bytes) ||
@@ -2570,6 +2766,9 @@ int32_t rmbg_metal_infer(
             enc = temporal_advance(eng, cb, enc, sbuf, out_a, save_as_keyframe != 0u, false);
         }
 
+        // Before feathering: the unfeathered alpha says which pixels are pure.
+        if (do_decon) encode_decontaminate(eng, enc, &decon, sbuf, out_a, src_w, src_h, src_ch);
+
         if (feather_radius > 0) {
             FeatherParams fp = {src_w, src_h, feather_radius};
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2597,6 +2796,7 @@ int32_t rmbg_metal_infer(
             [enc setBuffer:bbuf offset:0 atIndex:2];
             [enc setBuffer:out_r offset:0 atIndex:3];
             [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
+            decon_bind_apply(eng, enc, &decon, src_w, src_h, do_decon != 0u);
             [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
 
@@ -2728,6 +2928,8 @@ int32_t rmbg_metal_video_delta_refine(
             : out_a;
         uint32_t need_post = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
         if (!temporal_ensure(eng, src_w, src_h, src_ch)) return -3;
+        DeconLevels decon = decon_levels(src_w, src_h);
+        if (do_decon && !ensure_private_buf(eng->device, &eng->decon_buf, &eng->decon_cap, (size_t)decon.bytes)) return -4;
         uint32_t eff_bg_mode = bg_mode;
         uint32_t eff_bg_w = bg_w, eff_bg_h = bg_h;
 
@@ -2777,6 +2979,9 @@ int32_t rmbg_metal_video_delta_refine(
         temporal_smooth(eng, enc, sbuf, out_a);
         enc = temporal_advance(eng, cb, enc, sbuf, out_a, false, true);
 
+        // Before feathering: the unfeathered alpha says which pixels are pure.
+        if (do_decon) encode_decontaminate(eng, enc, &decon, sbuf, out_a, src_w, src_h, src_ch);
+
         if (feather_radius > 0u) {
             FeatherParams fp = {src_w, src_h, feather_radius};
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2803,6 +3008,7 @@ int32_t rmbg_metal_video_delta_refine(
             [enc setBuffer:bbuf offset:0 atIndex:2];
             [enc setBuffer:out_r offset:0 atIndex:3];
             [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
+            decon_bind_apply(eng, enc, &decon, src_w, src_h, do_decon != 0u);
             [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
         [enc endEncoding];

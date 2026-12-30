@@ -201,18 +201,18 @@ priv fn infer_region(
     let part = Vec.filled<u8>(crop.w.to_u64() * crop.h.to_u64(), 0)
     let gpu_ms = crop_matte(engine, img, crop, opts, mut part)?
     let matte = rmbg.core.region_matte(img.w, img.h, crop, keep, part.view_of())
-    let last = opts
-    // Feathering spreads the matte past the rectangle, so it is cut back before compositing.
+    gpu_ms += composite_matte(engine, img, bg_opt, opts, mut out_rgba, mut matte)?
+    // Feathering spreads the matte past the rectangle; put the bare backdrop back out there.
     if (opts.feather_radius > 0) {
-        let spread = opts
-        spread.decontaminate = false
-        spread.want_rgba = false
-        let none = Vec.filled<u8>(0, 0)
-        gpu_ms += composite_matte(engine, img, .None, spread, mut none, mut matte)?
-        rmbg.core.clear_outside(mut matte, img.w, keep)
-        last.feather_radius = 0
+        let bare = opts
+        bare.feather_radius = 0
+        bare.decontaminate = false
+        let backdrop = Vec.filled<u8>(out_rgba.len(), 0)
+        let empty = Vec.filled<u8>(matte.len(), 0)
+        gpu_ms += composite_matte(engine, img, bg_opt, bare, mut backdrop, mut empty)?
+        rmbg.core.copy_outside(mut out_rgba, backdrop.view_of(), img.w, 4, keep)
+        rmbg.core.copy_outside(mut matte, empty.view_of(), img.w, 1, keep)
     }
-    gpu_ms += composite_matte(engine, img, bg_opt, last, mut out_rgba, mut matte)?
     if (opts.want_alpha) { out_alpha = matte }
     gpu_ms
 }

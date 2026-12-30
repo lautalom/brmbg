@@ -283,6 +283,33 @@ if [ -e /dev/full ]; then # Linux only
 fi
 broken "unwritable output fails with ffmpeg's error" "No such file or directory" --in still.mp4 --out missing/dir/out.mov
 
+# Decontamination on full and delta-skipped frames: alpha and solid pixels as without it.
+cat > soft.py <<'EOF'
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+assert a and len(a) == len(b), 'size mismatch'
+assert a[3::4] == b[3::4], 'alpha changed'
+changed = 0
+for i in range(0, len(a), 4):
+    if a[i:i + 3] != b[i:i + 3]:
+        assert 0 < a[i + 3] < 255, 'colour changed at alpha %d' % a[i + 3]
+        changed += 1
+print('soft pixels changed:', changed)
+assert changed > 0
+EOF
+decon() { # extra video options
+    local v
+    for v in off on; do
+        "$BRMBG" --model "$MODEL" --in still.mp4 --out dc_$v.mov --codec qtrle --video-frames 6 "$@" \
+            $([ $v = on ] && echo --decontaminate) >run.log 2>&1 || { cat run.log; return 1; }
+        ffmpeg -y -v error -i dc_$v.mov -f rawvideo -pix_fmt rgba dc_$v.raw || return 1
+    done
+    python3 soft.py dc_off.raw dc_on.raw
+}
+for v in "" "--delta-skip" "--smooth" "--delta-skip --smooth"; do
+    check "decontaminate: video ${v:-full frames}" decon $v
+done
+
 cd "$ROOT" || exit 2
 if [ "$fails" = 0 ]; then
     rm -rf "$WORK"

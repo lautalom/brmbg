@@ -1186,6 +1186,120 @@ void main() {
 }
 #endif
 
+// Colour decontamination (--decontaminate). A pyramid of local foreground and background
+// colours, starting at quarter resolution: texel i of a level is Vec4Buf[2i] = (fg, weight),
+// Vec4Buf[2i+1] = (bg, weight). Coarse levels fill what the fine ones lack, so the search
+// distance follows the frame size. Each soft pixel then solves source = a*F + (1-a)*B.
+#define DECON_PURE_LO 0.8
+#define DECON_PURE_SPAN 0.18
+#define DECON_WEAK_WEIGHT 1e-3
+#define DECON_CONF_GAIN 2.0
+#define DECON_COLOR_REG 0.01
+#define DECON_GATE_LO 0.02
+#define DECON_GATE_HI 0.25
+#define DECON_COLOR_TRUST 0.9
+#define DECON_SOLID_NEAR 0.05
+#define DECON_PRIOR 0.05
+
+#if defined(DECON_FILL) || defined(APPLY_COMPOSITE)
+void decon_sample(Vec4Buf c, uint w, uint h, vec2 p, out vec3 f, out vec3 b) {
+    p = clamp(p, vec2(0.0), vec2(float(w - 1u), float(h - 1u)));
+    uint x0 = uint(p.x), y0 = uint(p.y);
+    uint x1 = min(x0 + 1u, w - 1u), y1 = min(y0 + 1u, h - 1u);
+    vec2 t = p - vec2(float(x0), float(y0));
+    uint i00 = (y0 * w + x0) * 2u, i01 = (y0 * w + x1) * 2u;
+    uint i10 = (y1 * w + x0) * 2u, i11 = (y1 * w + x1) * 2u;
+    f = mix(mix(c[i00].v.rgb, c[i01].v.rgb, t.x), mix(c[i10].v.rgb, c[i11].v.rgb, t.x), t.y);
+    b = mix(mix(c[i00 + 1u].v.rgb, c[i01 + 1u].v.rgb, t.x), mix(c[i10 + 1u].v.rgb, c[i11 + 1u].v.rgb, t.x), t.y);
+}
+#endif
+
+#ifdef DECON_SEED
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t alpha, src, level;
+    uint w, h, src_ch;
+    uint lw, lh;
+} pc;
+float decon_weight(float a) {
+    float a2 = a * a, a4 = a2 * a2;
+    return clamp((a - DECON_PURE_LO) / DECON_PURE_SPAN, 0.0, 1.0) + DECON_WEAK_WEIGHT * a4 * a4;
+}
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.lw || gid.y >= pc.lh) return;
+    U8Buf A = U8Buf(pc.alpha);
+    U8Buf S = U8Buf(pc.src);
+    Vec4Buf L = Vec4Buf(pc.level);
+    vec3 sf = vec3(0.0), sb = vec3(0.0);
+    float wf = 0.0, wb = 0.0;
+    for (uint dy = 0u; dy < 4u; dy++) {
+        uint y = min(gid.y * 4u + dy, pc.h - 1u);
+        for (uint dx = 0u; dx < 4u; dx++) {
+            uint idx = y * pc.w + min(gid.x * 4u + dx, pc.w - 1u);
+            uint off = idx * pc.src_ch;
+            vec3 c = vec3(load_u8(S, off), load_u8(S, off + 1u), load_u8(S, off + 2u)) * (1.0 / 255.0);
+            float a = load_u8(A, idx) * (1.0 / 255.0);
+            float f = decon_weight(a), b = decon_weight(1.0 - a);
+            sf += f * c;
+            sb += b * c;
+            wf += f;
+            wb += b;
+        }
+    }
+    uint o = (gid.y * pc.lw + gid.x) * 2u;
+    L[o].v = vec4(wf > 0.0 ? sf / wf : vec3(0.0), wf * (1.0 / 16.0));
+    L[o + 1u].v = vec4(wb > 0.0 ? sb / wb : vec3(0.0), wb * (1.0 / 16.0));
+}
+#endif
+
+#ifdef DECON_REDUCE
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t fine, coarse;
+    uint fw, fh, cw, ch;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.cw || gid.y >= pc.ch) return;
+    Vec4Buf F = Vec4Buf(pc.fine);
+    Vec4Buf C = Vec4Buf(pc.coarse);
+    uint o = (gid.y * pc.cw + gid.x) * 2u;
+    for (uint k = 0u; k < 2u; k++) {
+        vec3 s = vec3(0.0);
+        float w = 0.0;
+        for (uint dy = 0u; dy < 2u; dy++) {
+            for (uint dx = 0u; dx < 2u; dx++) {
+                uint i = min(gid.y * 2u + dy, pc.fh - 1u) * pc.fw + min(gid.x * 2u + dx, pc.fw - 1u);
+                vec4 v = F[i * 2u + k].v;
+                s += v.w * v.rgb;
+                w += v.w;
+            }
+        }
+        C[o + k].v = vec4(w > 0.0 ? s / w : vec3(0.0), w * 0.25);
+    }
+}
+#endif
+
+#ifdef DECON_FILL
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t coarse, fine;
+    uint cw, ch, fw, fh;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.fw || gid.y >= pc.fh) return;
+    Vec4Buf F = Vec4Buf(pc.fine);
+    vec3 cf, cb;
+    decon_sample(Vec4Buf(pc.coarse), pc.cw, pc.ch, (vec2(gid) + 0.5) * 0.5 - 0.5, cf, cb);
+    uint o = (gid.y * pc.fw + gid.x) * 2u;
+    vec4 f = F[o].v, b = F[o + 1u].v;
+    F[o].v = vec4(mix(cf, f.rgb, clamp(f.w * DECON_CONF_GAIN, 0.0, 1.0)), f.w);
+    F[o + 1u].v = vec4(mix(cb, b.rgb, clamp(b.w * DECON_CONF_GAIN, 0.0, 1.0)), b.w);
+}
+#endif
+
 #ifdef APPLY_COMPOSITE
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant, scalar) uniform Push {
@@ -1196,7 +1310,21 @@ layout(push_constant, scalar) uniform Push {
     uint bg_mode, bg_rgb;
     uint bg_w, bg_h;
     uint write_rgba, write_alpha, stretch;
+    uint64_t level;
+    uint lw, lh;
+    uint64_t near;
+    uint nw, nh, near_px;
 } pc;
+// Share of near-solid foreground around this pixel, from a coarse level of the pyramid.
+float decon_solid_near(vec2 p) {
+    Vec4Buf c = Vec4Buf(pc.near);
+    p = clamp(p, vec2(0.0), vec2(float(pc.nw - 1u), float(pc.nh - 1u)));
+    uint x0 = uint(p.x), y0 = uint(p.y);
+    uint x1 = min(x0 + 1u, pc.nw - 1u), y1 = min(y0 + 1u, pc.nh - 1u);
+    vec2 t = p - vec2(float(x0), float(y0));
+    return mix(mix(c[(y0 * pc.nw + x0) * 2u].v.w, c[(y0 * pc.nw + x1) * 2u].v.w, t.x),
+               mix(c[(y1 * pc.nw + x0) * 2u].v.w, c[(y1 * pc.nw + x1) * 2u].v.w, t.x), t.y);
+}
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.dst_w || gid.y >= pc.dst_h) return;
@@ -1212,34 +1340,25 @@ void main() {
     float fr = load_u8(S, s_off);
     float fg = load_u8(S, s_off + 1u);
     float fb = load_u8(S, s_off + 2u);
-    if (pc.stretch != 0u && au > 4u && au < 246u) {
-        float fr_sum = 0.0, fg_sum = 0.0, fb_sum = 0.0, wsum = 0.0;
-        int ih = int(pc.dst_h), iw = int(pc.dst_w);
-        for (int dy = -4; dy <= 4; dy += 2) {
-            int y = int(gid.y) + dy;
-            if (y < 0 || y >= ih) continue;
-            for (int dx = -4; dx <= 4; dx += 2) {
-                int x = int(gid.x) + dx;
-                if (x < 0 || x >= iw) continue;
-                uint nidx = uint(y) * pc.dst_w + uint(x);
-                uint na = load_u8_raw(A, nidx);
-                if (na >= 235u) {
-                    float w = 1.0 / (1.0 + float(dx * dx + dy * dy) * 0.08);
-                    uint noff = nidx * pc.src_ch;
-                    fr_sum += w * load_u8(S, noff);
-                    fg_sum += w * load_u8(S, noff + 1u);
-                    fb_sum += w * load_u8(S, noff + 2u);
-                    wsum += w;
-                }
-            }
-        }
-        if (wsum > 0.0) {
-            float inv_w = 1.0 / wsum;
-            float blend = clamp((1.0 - float(au) * (1.0 / 255.0)) * 0.85, 0.0, 0.85);
-            fr += (fr_sum * inv_w - fr) * blend;
-            fg += (fg_sum * inv_w - fg) * blend;
-            fb += (fb_sum * inv_w - fb) * blend;
-        }
+    if (pc.stretch != 0u && au > 0u && au < 255u) {
+        vec3 f0, b0;
+        decon_sample(Vec4Buf(pc.level), pc.lw, pc.lh, (vec2(gid) + 0.5) * 0.25 - 0.5, f0, b0);
+        vec3 c = vec3(fr, fg, fb) * (1.0 / 255.0);
+        float a = float(au) * (1.0 / 255.0);
+        // Where the colour disagrees clearly with alpha, the mask is softer than the real
+        // edge, and solving with it would overshoot. Only trusted next to a solid subject:
+        // in a wide half-transparent area the colour says nothing about coverage.
+        vec3 d = f0 - b0;
+        float t = clamp((dot(c - b0, d) + DECON_COLOR_REG * a) / (dot(d, d) + DECON_COLOR_REG), 0.0, 1.0);
+        float solid = decon_solid_near((vec2(gid) + 0.5) / float(pc.near_px) - 0.5);
+        float trust = DECON_COLOR_TRUST * smoothstep(0.0, DECON_SOLID_NEAR, solid);
+        float ae = a + (t - a) * smoothstep(DECON_GATE_LO, DECON_GATE_HI, abs(t - a)) * trust;
+        vec3 miss = c - ae * f0 - (1.0 - ae) * b0;
+        float gain = ae / (ae * ae + (1.0 - ae) * (1.0 - ae) + DECON_PRIOR);
+        vec3 f = clamp(f0 + gain * miss, 0.0, 1.0) * 255.0;
+        fr = f.r;
+        fg = f.g;
+        fb = f.b;
     }
     if (pc.bg_mode == 0u) {
         store_u8(OR, o_off, round_u8(fr));
