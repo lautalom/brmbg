@@ -28,6 +28,7 @@ struct Config {
     canvas: str
     shadow: bool
     shadow_opacity: str
+    codec: str
 }
 
 priv fn default_config() -> Config {
@@ -59,6 +60,7 @@ priv fn default_config() -> Config {
         canvas: ""
         shadow: false
         shadow_opacity: ""
+        codec: "auto"
     }
 }
 
@@ -173,6 +175,14 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
             if (i >= args.len()) { fail CliError { message: "missing value for --shadow-opacity" } }
             cfg.shadow = true
             cfg.shadow_opacity = args[i].clone()
+        } else if (a == "--codec") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --codec" } }
+            let codec = lower_ascii(args[i])
+            if (codec != "auto" && codec != "prores" && codec != "vp9" && codec != "qtrle" && codec != "h264") {
+                fail CliError { message: "invalid --codec ${args[i]}: expected auto, prores, vp9, qtrle or h264" }
+            }
+            cfg.codec = codec
         } else {
             fail CliError { message: "unknown argument: $a" }
         }

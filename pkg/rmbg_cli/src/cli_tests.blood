@@ -126,3 +126,82 @@ test "output format and model search order" {
     assert fallback.len() == 1u64
     assert fallback[0] == "/home/u/.local/share/brmbg/isnet-general-use.fp16.rmbg"
 }
+
+test "video rate, rotation and aspect helpers" {
+    assert choose_fps("30/1", "30/1") == "30/1"
+    assert choose_fps("30000/1001", "30000/1001") == "30000/1001"
+    assert choose_fps("30/1", "22/1") == "30/1"
+    assert choose_fps("90000/1", "2997/100") == "2997/100"
+    assert choose_fps("1000/1", "0/0") == "30/1"
+    assert choose_fps("240/1", "240/1") == "240/1"
+    assert is_quarter_turn("90")
+    assert is_quarter_turn("-90")
+    assert is_quarter_turn("270")
+    assert !is_quarter_turn("180")
+    assert !is_quarter_turn("")
+    assert display_sar("4:3", false) == "4/3"
+    assert display_sar("4:3", true) == "3/4"
+    assert display_sar("1:1", true) == ""
+    assert display_sar("0:1", false) == ""
+    assert frames_seconds(9u64, "30/1") == "0.300000"
+    assert frames_seconds(100u64, "30000/1001") == "3.336666"
+    assert kv_get("width=320\nheight=240\n", "height") == "240"
+    assert kv_get("width=320\n", "rotation") == ""
+}
+
+test "codec selection by container and transparency" {
+    assert resolve_codec("auto", "mov", true)? == "prores"
+    assert resolve_codec("auto", "webm", true)? == "vp9"
+    assert resolve_codec("auto", "mkv", true)? == "vp9"
+    assert resolve_codec("auto", "mp4", false)? == "h264"
+    assert resolve_codec("auto", "mov", false)? == "h264"
+    assert resolve_codec("auto", "mkv", false)? == "h264"
+    assert resolve_codec("auto", "webm", false)? == "vp9"
+    assert resolve_codec("qtrle", "mov", true)? == "qtrle"
+    let cases: Vec<(str, str, bool)> = [
+        ("auto", "mp4", true),
+        ("auto", "avi", true),
+        ("h264", "mov", true),
+        ("h264", "webm", false),
+        ("prores", "webm", true),
+        ("prores", "mp4", false),
+        ("vp9", "mov", false),
+        ("qtrle", "avi", false),
+    ]
+    for c in cases {
+        let (codec, container, transparent) = c
+        let rejected = try {
+            let _ = resolve_codec(codec, container, transparent)?
+            false
+        } catch {
+            CliError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "audio copy rules" {
+    assert audio_copies("aac", "mp4")
+    assert audio_copies("opus", "webm")
+    assert !audio_copies("aac", "webm")
+    assert audio_copies("pcm_s16le", "mov")
+    assert !audio_copies("pcm_s16le", "mp4")
+    assert !audio_copies("flac", "mov")
+    assert audio_copies("wmav2", "mkv")
+    let args: Vec<str> = []
+    push_audio_args(mut args, ["unknown", "aac"], "mp4")
+    assert std.text.join(args, " ") == "-map 1:a:1 -c:a:0 copy"
+}
+
+test "parse_args validates --codec" {
+    let args: Vec<str> = ["--codec", "ProRes"]
+    assert parse_args(args)?.codec == "prores"
+    let bad: Vec<str> = ["--codec", "av1"]
+    let rejected = try {
+        let _ = parse_args(bad)?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert rejected
+}
