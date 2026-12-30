@@ -1,0 +1,73 @@
+namespace rmbg.cli
+
+test "parse_args handles studio flags and thresholds" {
+    let args: Vec<str> = [
+        "--model", "w.rmbg",
+        "--in", "a.jpg",
+        "--out", "b.png",
+        "--bg", "blur:14",
+        "--feather", "3",
+        "--decontaminate",
+        "--delta-skip",
+        "--stats",
+        "--cut-thresh", "0.2",
+        "--keyframe-interval", "24",
+    ]
+    let cfg = parse_args(args)?
+    assert cfg.model_path == "w.rmbg"
+    assert cfg.in_path == "a.jpg"
+    assert cfg.out_path == "b.png"
+    assert cfg.bg_arg == "blur:14"
+    assert cfg.feather == 3u32
+    assert cfg.decontaminate
+    assert cfg.delta_skip
+    assert cfg.stats
+    assert cfg.keyframe_interval == 24u64
+    assert cfg.cut_thresh > 0.19 && cfg.cut_thresh < 0.21
+}
+
+test "parse_args rejects missing flag value" {
+    let args: Vec<str> = ["--model"]
+    let rejected = try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert rejected
+}
+
+test "parse_hex_rgb and parse_blur_radius" {
+    assert parse_hex_rgb("#00FF00")? == 0x00FF00u32
+    assert parse_hex_rgb("#1a2B3c")? == 0x1A2B3Cu32
+    let bad_hex = try {
+        let _ = parse_hex_rgb("00FF00")?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_hex
+    assert parse_blur_radius("blur:14")? == 14u32
+    let bad_blur = try {
+        let _ = parse_blur_radius("blur:0")?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+    assert bad_blur
+}
+
+test "path helpers" {
+    assert is_video_path("clip.MP4")
+    assert is_video_path("out.mov")
+    assert !is_video_path("photo.jpg")
+    assert is_image_name("PHOTO.JPEG")
+    assert is_image_name("mask.png")
+    assert !is_image_name("clip.mp4")
+    assert stem_of("01_portrait_hair.jpg") == "01_portrait_hair"
+    assert stem_of("noext") == "noext"
+    assert pad3_u64(0u64) == "000"
+    assert pad3_u64(9u64) == "009"
+    assert pad3_u64(42u64) == "042"
+    assert pad3_u64(150u64) == "150"
+}

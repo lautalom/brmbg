@@ -1,5 +1,12 @@
 namespace rmbg.metal
 
+pub const BG_TRANSPARENT: u32 = 0u32
+pub const BG_SOLID_RGB: u32 = 1u32
+pub const BG_IMAGE_RGBA: u32 = 2u32
+pub const BG_BLUR_SOURCE: u32 = 3u32
+
+pub const EFFECT_DECONTAMINATE: u32 = 1u32
+
 extern service MetalShim {
     fn smoke_test(@ptr mut out_buf: [u8], out_cap: u64, @ptr mut out_sum: [f32]) -> i32 = "rmbg_metal_smoke_test"
     fn open(
@@ -24,6 +31,7 @@ extern service MetalShim {
         bg_w: u32,
         bg_h: u32,
         feather_radius: u32,
+        effect_flags: u32,
         save_as_keyframe: u32,
         @ptr mut out_rgba: [u8],
         out_rgba_cap: u64,
@@ -52,6 +60,7 @@ extern service MetalShim {
         bg_w: u32,
         bg_h: u32,
         feather_radius: u32,
+        effect_flags: u32,
         @ptr mut out_rgba: [u8],
         out_rgba_cap: u64,
         @ptr mut out_alpha: [u8],
@@ -73,6 +82,7 @@ pub struct SmokeResult {
     fp16_sum: f32
 }
 
+@derive(Copy)
 pub struct ModelInfo {
     input_w: u32
     input_h: u32
@@ -83,6 +93,7 @@ pub struct ModelInfo {
     arena_bytes: u64
 }
 
+@derive(Copy)
 pub struct DiffStats {
     mean_abs_diff: f32
     edge_band_diff: f32
@@ -90,7 +101,20 @@ pub struct DiffStats {
     gpu_ms: f32
 }
 
-pub struct MetalEngine {
+@derive(Copy)
+pub struct InferOptions {
+    bg_mode: u32
+    bg_rgb_packed: u32
+    bg_w: u32
+    bg_h: u32
+    feather_radius: u32
+    decontaminate: bool
+    save_as_keyframe: bool
+    want_rgba: bool
+    want_alpha: bool
+}
+
+pub linear struct MetalEngine {
     priv handle: u64
 }
 
@@ -106,7 +130,9 @@ priv fn cstr_to_str(buf: [u8]) -> str {
         return ""
     }
     let slice = buf[0..i]
-    try { std.text.from_utf8_slice(slice)? } catch { _ => "invalid utf8" }
+    try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => "invalid utf8"
+    }
 }
 
 pub fn run_smoke_test() -> SmokeResult needs { MetalShim } fails { MetalError } {
@@ -137,8 +163,9 @@ pub fn open(weights_path: str) -> MetalEngine needs { MetalShim } fails { MetalE
 }
 
 pub fn close(move engine: MetalEngine) needs { MetalShim } {
-    if (engine.handle != 0) {
-        MetalShim.close(engine.handle)
+    let MetalEngine { handle } = engine
+    if (handle != 0) {
+        MetalShim.close(handle)
     }
 }
 
@@ -180,26 +207,20 @@ pub fn infer(
     src_w: u32,
     src_h: u32,
     src_ch: u32,
-    bg_mode: u32,
-    bg_rgb_packed: u32,
     bg_rgba: Option<[u8]>,
-    bg_w: u32,
-    bg_h: u32,
-    feather_radius: u32,
-    save_as_keyframe: bool,
+    options: InferOptions,
     mut out_rgba: Vec<u8>,
     mut out_alpha: Vec<u8>,
-    want_rgba: bool,
-    want_alpha: bool,
 ) -> f32 needs { MetalShim } fails { MetalError } {
     let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let kf_flag: u32 = if (save_as_keyframe) { 1 } else { 0 }
-    let r_cap: u64 = if (want_rgba) { out_rgba.len() } else { 0 }
-    let a_cap: u64 = if (want_alpha) { out_alpha.len() } else { 0 }
+    let kf_flag: u32 = if (options.save_as_keyframe) { 1 } else { 0 }
+    let eff_flags: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
+    let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
     let rc = MetalShim.infer(
         engine.handle, src_pixels, src_w, src_h, src_ch,
-        bg_mode, bg_rgb_packed, bg_rgba, bg_w, bg_h,
-        feather_radius, kf_flag, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
+        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
+        options.feather_radius, eff_flags, kf_flag, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
     )
     if (rc != 0) {
         let msg = engine_last_error(engine.handle)
@@ -235,24 +256,19 @@ pub fn video_delta_refine(
     src_w: u32,
     src_h: u32,
     src_ch: u32,
-    bg_mode: u32,
-    bg_rgb_packed: u32,
     bg_rgba: Option<[u8]>,
-    bg_w: u32,
-    bg_h: u32,
-    feather_radius: u32,
+    options: InferOptions,
     mut out_rgba: Vec<u8>,
     mut out_alpha: Vec<u8>,
-    want_rgba: bool,
-    want_alpha: bool,
 ) -> f32 needs { MetalShim } fails { MetalError } {
     let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let r_cap: u64 = if (want_rgba) { out_rgba.len() } else { 0 }
-    let a_cap: u64 = if (want_alpha) { out_alpha.len() } else { 0 }
+    let eff_flags: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
+    let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
     let rc = MetalShim.video_delta_refine(
         engine.handle, src_pixels, src_w, src_h, src_ch,
-        bg_mode, bg_rgb_packed, bg_rgba, bg_w, bg_h,
-        feather_radius, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
+        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
+        options.feather_radius, eff_flags, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
     )
     if (rc != 0) {
         fail MetalError { code: rc, message: "metal delta_refine failed" }

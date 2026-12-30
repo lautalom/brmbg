@@ -100,6 +100,10 @@ typedef struct {
 } PreprocessParams;
 
 typedef struct {
+    uint32_t w, h, src_ch, radius;
+} BlurParams;
+
+typedef struct {
     uint32_t h_in, w_in, c_in;
     uint32_t h_out, w_out, c_out;
     uint32_t kh, kw, sh, sw, ph, pw, dh, dw;
@@ -233,53 +237,186 @@ static const char *kMetalSource =
 "    c[gid] = a[gid] + b[gid];\n"
 "}\n"
 "\n"
-"kernel void preprocess_rgb_to_nhwc_fp16(\n"
+"struct BlurParams { uint w, h, src_ch, radius; };\n"
+"\n"
+"inline float lanczos3(float x) {\n"
+"    float ax = fabs(x);\n"
+"    if (ax < 1e-5f) return 1.0f;\n"
+"    if (ax >= 3.0f) return 0.0f;\n"
+"    float px = 3.14159265358979323846f * x;\n"
+"    return (sin(px) * sin(px * (1.0f / 3.0f))) / (px * px * (1.0f / 3.0f));\n"
+"}\n"
+"\n"
+"// Pass 1: horizontal Lanczos-3 from RGB24/RGBA32 src [src_h, src_w] -> float4 tmp [src_h, dst_w].\n"
+"kernel void preprocess_lanczos_h(\n"
 "    device const uchar *src [[buffer(0)]],\n"
+"    device half4 *tmp [[buffer(1)]],\n"
+"    constant PreprocessParams &p [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.dst_w || gid.y >= p.src_h) return;\n"
+"    float scale = float(p.src_w) / float(p.dst_w);\n"
+"    float fscale = max(1.0f, scale);\n"
+"    float support = 3.0f * fscale;\n"
+"    float center = (float(gid.x) + 0.5f) * scale;\n"
+"    int x0 = max(0, int(floor(center - support)));\n"
+"    int x1 = min(int(p.src_w) - 1, int(ceil(center + support)));\n"
+"    float3 acc = float3(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    uint row_off = gid.y * p.src_w * p.src_ch;\n"
+"    for (int x = x0; x <= x1; x++) {\n"
+"        float d = (float(x) + 0.5f - center) / fscale;\n"
+"        float w = lanczos3(d);\n"
+"        if (w == 0.0f) continue;\n"
+"        uint off = row_off + uint(x) * p.src_ch;\n"
+"        acc += w * float3(float(src[off]), float(src[off + 1u]), float(src[off + 2u]));\n"
+"        wsum += w;\n"
+"    }\n"
+"    if (wsum > 1e-6f) acc /= wsum;\n"
+"    acc = clamp(acc, 0.0f, 255.0f);\n"
+"    tmp[gid.y * p.dst_w + gid.x] = half4(half(acc.x), half(acc.y), half(acc.z), 0.0h);\n"
+"}\n"
+"\n"
+"// Pass 2: vertical Lanczos-3 + normalize from tmp [src_h, dst_w] -> slot 0 [dst_h, dst_w].\n"
+"kernel void preprocess_lanczos_v(\n"
+"    device const half4 *tmp [[buffer(0)]],\n"
 "    device half4 *dst [[buffer(1)]],\n"
 "    constant PreprocessParams &p [[buffer(2)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
 "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
-"    float scale_x = float(p.src_w) / float(p.dst_w);\n"
-"    float scale_y = float(p.src_h) / float(p.dst_h);\n"
-"    float r = 0.0f, g = 0.0f, b = 0.0f;\n"
-"    if (scale_x > 1.25f || scale_y > 1.25f) {\n"
-"        float x0f = float(gid.x) * scale_x;\n"
-"        float x1f = float(gid.x + 1u) * scale_x;\n"
-"        float y0f = float(gid.y) * scale_y;\n"
-"        float y1f = float(gid.y + 1u) * scale_y;\n"
-"        uint x0 = min(uint(floor(x0f)), p.src_w - 1u);\n"
-"        uint x1 = min(max(x0 + 1u, uint(ceil(x1f))), p.src_w);\n"
-"        uint y0 = min(uint(floor(y0f)), p.src_h - 1u);\n"
-"        uint y1 = min(max(y0 + 1u, uint(ceil(y1f))), p.src_h);\n"
-"        float wsum = 0.0f;\n"
-"        for (uint y = y0; y < y1; y++) {\n"
-"            float wy = min(float(y + 1u), y1f) - max(float(y), y0f);\n"
-"            if (wy <= 0.0f) continue;\n"
-"            for (uint x = x0; x < x1; x++) {\n"
-"                float wx = min(float(x + 1u), x1f) - max(float(x), x0f);\n"
-"                if (wx <= 0.0f) continue;\n"
-"                float w = wx * wy;\n"
-"                uint off = (y * p.src_w + x) * p.src_ch;\n"
-"                r += w * float(src[off]);\n"
-"                g += w * float(src[off + 1u]);\n"
-"                b += w * float(src[off + 2u]);\n"
-"                wsum += w;\n"
-"            }\n"
-"        }\n"
-"        if (wsum > 0.0f) { float inv = 1.0f / wsum; r *= inv; g *= inv; b *= inv; }\n"
-"    } else {\n"
-"        float sx = (float(gid.x) + 0.5f) * scale_x - 0.5f;\n"
-"        float sy = (float(gid.y) + 0.5f) * scale_y - 0.5f;\n"
-"        r = sample_src_ch(src, p.src_w, p.src_h, p.src_ch, sx, sy, 0);\n"
-"        g = sample_src_ch(src, p.src_w, p.src_h, p.src_ch, sx, sy, 1);\n"
-"        b = sample_src_ch(src, p.src_w, p.src_h, p.src_ch, sx, sy, 2);\n"
+"    float scale = float(p.src_h) / float(p.dst_h);\n"
+"    float fscale = max(1.0f, scale);\n"
+"    float support = 3.0f * fscale;\n"
+"    float center = (float(gid.y) + 0.5f) * scale;\n"
+"    int y0 = max(0, int(floor(center - support)));\n"
+"    int y1 = min(int(p.src_h) - 1, int(ceil(center + support)));\n"
+"    float3 acc = float3(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    for (int y = y0; y <= y1; y++) {\n"
+"        float d = (float(y) + 0.5f - center) / fscale;\n"
+"        float w = lanczos3(d);\n"
+"        if (w == 0.0f) continue;\n"
+"        acc += w * float3(tmp[uint(y) * p.dst_w + gid.x].xyz);\n"
+"        wsum += w;\n"
 "    }\n"
-"    r = (r * p.max_px_inv - p.mean0) / p.std0;\n"
-"    g = (g * p.max_px_inv - p.mean1) / p.std1;\n"
-"    b = (b * p.max_px_inv - p.mean2) / p.std2;\n"
+"    if (wsum > 1e-6f) acc /= wsum;\n"
+"    acc = clamp(rint(clamp(acc, 0.0f, 255.0f)), 0.0f, 255.0f);\n"
+"    float r = (acc.x * p.max_px_inv - p.mean0) / p.std0;\n"
+"    float g = (acc.y * p.max_px_inv - p.mean1) / p.std1;\n"
+"    float b = (acc.z * p.max_px_inv - p.mean2) / p.std2;\n"
 "    dst[gid.y * p.dst_w + gid.x] = half4(half(r), half(g), half(b), 0.0h);\n"
 "}\n"
 "\n"
+"// 2D Halo-tiled 3x3 stride-1 d=1 Conv2D (BM=4x8=32, BN=64, BK=16, 4 sg, FP32 acc).\n"
+"kernel void conv2d_halo_direct_n64_fp32(\n"
+"    device const half *x [[buffer(0)]], device const half *w [[buffer(1)]],\n"
+"    device const float *b [[buffer(2)]], device half *out [[buffer(3)]],\n"
+"    constant ConvParams &p [[buffer(4)]],\n"
+"    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],\n"
+"    uint sg_id [[simdgroup_index_in_threadgroup]]) {\n"
+"    constexpr uint HS = 16, BS = 64;\n"
+"    threadgroup half Halo[60 * HS];\n"
+"    threadgroup half Bs[16 * BS];\n"
+"    threadgroup float Cs[32 * 64];\n"
+"    uint tg_n = tgid.x * 64u, ox0 = tgid.y * 8u, oy0 = tgid.z * 4u;\n"
+"    uint row0 = (sg_id >> 1) * 2u;\n"
+"    uint sg_r = (sg_id >> 1) * 16u, sg_c = (sg_id & 1u) * 32u;\n"
+"    simdgroup_matrix<float,8,8> C[2][4];\n"
+"    for (int i=0;i<2;i++) for (int j=0;j<4;j++) C[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);\n"
+"    uint hp0 = tid >> 2, hc4 = (tid & 3u) * 4u, hp1 = hp0 + 32u;\n"
+"    int hy0 = int(oy0) - 1 + int(hp0 / 10u), hx0 = int(ox0) - 1 + int(hp0 % 10u);\n"
+"    bool ok0 = (hp0 < 60u) && hy0 >= 0 && hy0 < int(p.h_in) && hx0 >= 0 && hx0 < int(p.w_in);\n"
+"    uint xp0 = ok0 ? (uint(hy0) * p.w_in + uint(hx0)) * p.c_in : 0u;\n"
+"    int hy1 = int(oy0) - 1 + int(hp1 / 10u), hx1 = int(ox0) - 1 + int(hp1 % 10u);\n"
+"    bool ok1 = (hp1 < 60u) && hy1 >= 0 && hy1 < int(p.h_in) && hx1 >= 0 && hx1 < int(p.w_in);\n"
+"    uint xp1 = ok1 ? (uint(hy1) * p.w_in + uint(hx1)) * p.c_in : 0u;\n"
+"    uint b_r0 = tid >> 4, b_c4 = (tid & 15u) * 4u, n_b = tg_n + b_c4;\n"
+"    bool nb_ok = n_b + 3u < p.c_out;\n"
+"    for (uint ci = 0; ci < p.c_in; ci += 16u) {\n"
+"        if (hp0 < 60u) *reinterpret_cast<threadgroup half4*>(&Halo[hp0 * HS + hc4]) = ok0 ? *reinterpret_cast<device const half4*>(x + xp0 + ci + hc4) : half4(0.0h);\n"
+"        if (hp1 < 60u) *reinterpret_cast<threadgroup half4*>(&Halo[hp1 * HS + hc4]) = ok1 ? *reinterpret_cast<device const half4*>(x + xp1 + ci + hc4) : half4(0.0h);\n"
+"        for (uint ky = 0; ky < 3u; ky++) {\n"
+"            for (uint kx = 0; kx < 3u; kx++) {\n"
+"                uint tap_k = (ky * 3u + kx) * p.c_in;\n"
+"                *reinterpret_cast<threadgroup half4*>(&Bs[b_r0 * BS + b_c4]) = nb_ok ? *reinterpret_cast<device const half4*>(w + (tap_k + ci + b_r0) * p.n_pad + n_b) : half4(0.0h);\n"
+"                *reinterpret_cast<threadgroup half4*>(&Bs[(b_r0 + 8u) * BS + b_c4]) = nb_ok ? *reinterpret_cast<device const half4*>(w + (tap_k + ci + b_r0 + 8u) * p.n_pad + n_b) : half4(0.0h);\n"
+"                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"                uint h0_off = ((row0 + ky) * 10u + kx) * HS;\n"
+"                uint h1_off = ((row0 + 1u + ky) * 10u + kx) * HS;\n"
+"                for (uint ko = 0; ko < 16u; ko += 8u) {\n"
+"                    simdgroup_matrix<half,8,8> A0, A1, B[4];\n"
+"                    simdgroup_load(A0, &Halo[h0_off + ko], HS);\n"
+"                    simdgroup_load(A1, &Halo[h1_off + ko], HS);\n"
+"                    for (int j=0;j<4;j++) simdgroup_load(B[j], &Bs[ko * BS + sg_c + j * 8u], BS);\n"
+"                    for (int j=0;j<4;j++) { simdgroup_multiply_accumulate(C[0][j], A0, B[j], C[0][j]); simdgroup_multiply_accumulate(C[1][j], A1, B[j], C[1][j]); }\n"
+"                }\n"
+"                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    for (int i=0;i<2;i++) for (int j=0;j<4;j++) simdgroup_store(C[i][j], &Cs[(sg_r + i*8u) * 64u + sg_c + j*8u], 64);\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    uint r0 = tid >> 4, c4 = (tid & 15u) * 4u, n_out = tg_n + c4;\n"
+"    if (n_out + 3u < p.c_out) {\n"
+"        float4 bias = float4(b[n_out], b[n_out+1], b[n_out+2], b[n_out+3]);\n"
+"        for (uint rr = 0; rr < 4; rr++) {\n"
+"            uint row = r0 + rr * 8u;\n"
+"            uint oy = oy0 + (row >> 3), ox = ox0 + (row & 7u);\n"
+"            if (oy < p.h_out && ox < p.w_out) {\n"
+"                float4 v = *reinterpret_cast<threadgroup float4*>(&Cs[row * 64u + c4]) + bias;\n"
+"                if (p.fuse_relu) v = max(v, 0.0f);\n"
+"                *reinterpret_cast<device half4*>(out + (oy * p.w_out + ox) * p.c_out + n_out) = half4(v);\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"// Separable Gaussian-weighted blur for --bg blur:<radius>\n"
+"kernel void bg_blur_h_rgba(\n"
+"    device const uchar *src [[buffer(0)]],\n"
+"    device uchar4 *tmp [[buffer(1)]],\n"
+"    constant BlurParams &p [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.w || gid.y >= p.h) return;\n"
+"    int r = int(p.radius);\n"
+"    int step = max(1, r / 8);\n"
+"    float sigma = max(1.0f, float(r) * 0.5f);\n"
+"    float inv2s2 = 1.0f / (2.0f * sigma * sigma);\n"
+"    float3 acc = float3(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    uint row = gid.y * p.w * p.src_ch;\n"
+"    for (int dx = -r; dx <= r; dx += step) {\n"
+"        int x = clamp(int(gid.x) + dx, 0, int(p.w - 1u));\n"
+"        float w = exp(-float(dx * dx) * inv2s2);\n"
+"        uint off = row + uint(x) * p.src_ch;\n"
+"        acc += w * float3(float(src[off]), float(src[off+1u]), float(src[off+2u]));\n"
+"        wsum += w;\n"
+"    }\n"
+"    acc /= max(wsum, 1e-6f);\n"
+"    tmp[gid.y * p.w + gid.x] = uchar4(uchar(clamp(rint(acc.x), 0.0f, 255.0f)), uchar(clamp(rint(acc.y), 0.0f, 255.0f)), uchar(clamp(rint(acc.z), 0.0f, 255.0f)), 255);\n"
+"}\n"
+"\n"
+"kernel void bg_blur_v_rgba(\n"
+"    device const uchar4 *tmp [[buffer(0)]],\n"
+"    device uchar4 *dst [[buffer(1)]],\n"
+"    constant BlurParams &p [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.w || gid.y >= p.h) return;\n"
+"    int r = int(p.radius);\n"
+"    int step = max(1, r / 8);\n"
+"    float sigma = max(1.0f, float(r) * 0.5f);\n"
+"    float inv2s2 = 1.0f / (2.0f * sigma * sigma);\n"
+"    float3 acc = float3(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    for (int dy = -r; dy <= r; dy += step) {\n"
+"        int y = clamp(int(gid.y) + dy, 0, int(p.h - 1u));\n"
+"        float w = exp(-float(dy * dy) * inv2s2);\n"
+"        uchar4 tv = tmp[uint(y) * p.w + gid.x];\n"
+"        acc += w * float3(float(tv.x), float(tv.y), float(tv.z));\n"
+"        wsum += w;\n"
+"    }\n"
+"    acc /= max(wsum, 1e-6f);\n"
+"    dst[gid.y * p.w + gid.x] = uchar4(uchar(clamp(rint(acc.x), 0.0f, 255.0f)), uchar(clamp(rint(acc.y), 0.0f, 255.0f)), uchar(clamp(rint(acc.z), 0.0f, 255.0f)), 255);\n"
+"}\n"
 "// conv_in: x is [H_in, W_in, 4] FP16, w is [C_out, 3, 3, 4] FP16, b is [C_out] FP32\n"
 "kernel void conv2d_in_3ch_fp16(\n"
 "    device const half4 *x [[buffer(0)]],\n"
@@ -748,9 +885,41 @@ static const char *kMetalSource =
 "    uchar au = alpha[idx];\n"
 "    uint s_off = idx * p.src_ch;\n"
 "    uint o_off = idx * 4u;\n"
-"    uchar sr = src[s_off], sg = src[s_off + 1u], sb = src[s_off + 2u];\n"
+"    float fr = float(src[s_off]), fg = float(src[s_off + 1u]), fb = float(src[s_off + 2u]);\n"
+"    if (p.stretch != 0u && au > 4u && au < 246u) {\n"
+"        float fr_sum = 0.0f, fg_sum = 0.0f, fb_sum = 0.0f, wsum = 0.0f;\n"
+"        int ih = int(p.dst_h), iw = int(p.dst_w);\n"
+"        for (int dy = -4; dy <= 4; dy += 2) {\n"
+"            int y = int(gid.y) + dy;\n"
+"            if (y < 0 || y >= ih) continue;\n"
+"            for (int dx = -4; dx <= 4; dx += 2) {\n"
+"                int x = int(gid.x) + dx;\n"
+"                if (x < 0 || x >= iw) continue;\n"
+"                uint nidx = uint(y) * p.dst_w + uint(x);\n"
+"                uchar na = alpha[nidx];\n"
+"                if (na >= 235u) {\n"
+"                    float w = 1.0f / (1.0f + float(dx*dx + dy*dy) * 0.08f);\n"
+"                    uint noff = nidx * p.src_ch;\n"
+"                    fr_sum += w * float(src[noff]);\n"
+"                    fg_sum += w * float(src[noff+1u]);\n"
+"                    fb_sum += w * float(src[noff+2u]);\n"
+"                    wsum += w;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"        if (wsum > 0.0f) {\n"
+"            float inv_w = 1.0f / wsum;\n"
+"            float blend = clamp((1.0f - float(au) * (1.0f / 255.0f)) * 0.85f, 0.0f, 0.85f);\n"
+"            fr += (fr_sum * inv_w - fr) * blend;\n"
+"            fg += (fg_sum * inv_w - fg) * blend;\n"
+"            fb += (fb_sum * inv_w - fb) * blend;\n"
+"        }\n"
+"    }\n"
 "    if (p.bg_mode == 0u) {\n"
-"        out_rgba[o_off] = sr; out_rgba[o_off+1] = sg; out_rgba[o_off+2] = sb; out_rgba[o_off+3] = au;\n"
+"        out_rgba[o_off]   = uchar(clamp(rint(fr), 0.0f, 255.0f));\n"
+"        out_rgba[o_off+1] = uchar(clamp(rint(fg), 0.0f, 255.0f));\n"
+"        out_rgba[o_off+2] = uchar(clamp(rint(fb), 0.0f, 255.0f));\n"
+"        out_rgba[o_off+3] = au;\n"
 "    } else {\n"
 "        float br, bgc, bb;\n"
 "        if (p.bg_mode == 1u) {\n"
@@ -763,9 +932,9 @@ static const char *kMetalSource =
 "            bb = sample_src_ch(bg, p.bg_w, p.bg_h, 4u, bsx, bsy, 2);\n"
 "        }\n"
 "        float af = float(au) / 255.0f, inv = 1.0f - af;\n"
-"        out_rgba[o_off]   = uchar(clamp(rint(float(sr)*af + br*inv), 0.0f, 255.0f));\n"
-"        out_rgba[o_off+1] = uchar(clamp(rint(float(sg)*af + bgc*inv), 0.0f, 255.0f));\n"
-"        out_rgba[o_off+2] = uchar(clamp(rint(float(sb)*af + bb*inv), 0.0f, 255.0f));\n"
+"        out_rgba[o_off]   = uchar(clamp(rint(fr*af + br*inv), 0.0f, 255.0f));\n"
+"        out_rgba[o_off+1] = uchar(clamp(rint(fg*af + bgc*inv), 0.0f, 255.0f));\n"
+"        out_rgba[o_off+2] = uchar(clamp(rint(fb*af + bb*inv), 0.0f, 255.0f));\n"
 "        out_rgba[o_off+3] = 255;\n"
 "    }\n"
 "}\n"
@@ -820,6 +989,7 @@ static const char *kMetalSource =
 "    uint bx = tid % 16u;\n"
 "    uint by = tid / 16u;\n"
 "    float bsum = 0.0f, besum = 0.0f, becnt = 0.0f;\n"
+"    float sub[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
 "    for (uint ty = 0; ty < 8u; ty++) {\n"
 "        for (uint tx = 0; tx < 8u; tx++) {\n"
 "            uint gx = bx * 8u + tx;\n"
@@ -842,13 +1012,15 @@ static const char *kMetalSource =
 "            float4 k = key_thumb[gy * 128u + gx];\n"
 "            float d = (fabs(sr * inv - k.x) + fabs(sg * inv - k.y) + fabs(sb * inv - k.z)) * (1.0f / 3.0f);\n"
 "            bsum += d;\n"
+"            sub[(ty >> 2) * 2u + (tx >> 2)] += d;\n"
 "            if (k.w > 0.5f) { besum += d; becnt += 1.0f; }\n"
 "        }\n"
 "    }\n"
+"    float sub_max = max(max(sub[0], sub[1]), max(sub[2], sub[3])) * (1.0f / 16.0f);\n"
 "    s_sum[tid] = bsum;\n"
 "    s_esum[tid] = besum;\n"
 "    s_ecnt[tid] = becnt;\n"
-"    s_bmax[tid] = bsum * (1.0f / 64.0f);\n"
+"    s_bmax[tid] = max(bsum * (1.0f / 64.0f), sub_max * 0.85f);\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    if (tid == 0) {\n"
 "        float tsum = 0.0f, tesum = 0.0f, tecnt = 0.0f, tmax = 0.0f;\n"
@@ -891,14 +1063,38 @@ static const char *kMetalSource =
 "    float cg = float(cur_src[cur_off + 1u]);\n"
 "    float cb = float(cur_src[cur_off + 2u]);\n"
 "    if (amax - amin > 10 || (a_center > 4 && a_center < 251)) {\n"
-"        // Joint bilateral warp: weight key_alpha neighbors by RGB similarity to current pixel.\n"
+"        // Local +-4 px (step 2) RGB SAD block-match to warp key_alpha toward moved edge.\n"
+"        int best_dx = 0, best_dy = 0;\n"
+"        float best_sad = 1e20f;\n"
+"        for (int mdy = -4; mdy <= 4; mdy += 2) {\n"
+"            for (int mdx = -4; mdx <= 4; mdx += 2) {\n"
+"                float sad = 0.0f;\n"
+"                for (int sy = -2; sy <= 2; sy += 2) {\n"
+"                    int cy = clamp(int(gid.y) + sy, 0, int(p.src_h - 1u));\n"
+"                    int ky = clamp(int(gid.y) + sy + mdy, 0, int(p.src_h - 1u));\n"
+"                    for (int sx = -2; sx <= 2; sx += 2) {\n"
+"                        int cx = clamp(int(gid.x) + sx, 0, int(p.src_w - 1u));\n"
+"                        int kx = clamp(int(gid.x) + sx + mdx, 0, int(p.src_w - 1u));\n"
+"                        uint coff = (uint(cy) * p.src_w + uint(cx)) * p.src_ch;\n"
+"                        uint koff = (uint(ky) * p.src_w + uint(kx)) * p.src_ch;\n"
+"                        sad += fabs(float(cur_src[coff]) - float(key_src[koff]))\n"
+"                             + fabs(float(cur_src[coff+1u]) - float(key_src[koff+1u]))\n"
+"                             + fabs(float(cur_src[coff+2u]) - float(key_src[koff+2u]));\n"
+"                    }\n"
+"                }\n"
+"                if (sad < best_sad) { best_sad = sad; best_dx = mdx; best_dy = mdy; }\n"
+"            }\n"
+"        }\n"
+"        // Joint bilateral refinement around warped center (x+best_dx, y+best_dy).\n"
+"        int wx0 = int(gid.x) + best_dx;\n"
+"        int wy0 = int(gid.y) + best_dy;\n"
 "        float wsum = 0.0f, asum = 0.0f;\n"
 "        constexpr float inv_col_var = 1.0f / (2.0f * 26.0f * 26.0f);\n"
 "        constexpr float inv_spa_var = 1.0f / (2.0f * 2.5f * 2.5f);\n"
-"        for (int dy = -3; dy <= 3; dy++) {\n"
-"            int y = clamp(int(gid.y) + dy, 0, int(p.src_h - 1u));\n"
-"            for (int dx = -3; dx <= 3; dx++) {\n"
-"                int x = clamp(int(gid.x) + dx, 0, int(p.src_w - 1u));\n"
+"        for (int dy = -2; dy <= 2; dy++) {\n"
+"            int y = clamp(wy0 + dy, 0, int(p.src_h - 1u));\n"
+"            for (int dx = -2; dx <= 2; dx++) {\n"
+"                int x = clamp(wx0 + dx, 0, int(p.src_w - 1u));\n"
 "                uint kidx = uint(y) * p.src_w + uint(x);\n"
 "                uint koff = kidx * p.src_ch;\n"
 "                float dr = float(key_src[koff]) - cr;\n"
@@ -971,6 +1167,12 @@ struct RmbgMetalEngine {
     size_t out_alpha_cap;
     id<MTLBuffer> tmp_alpha_buf;
     size_t tmp_alpha_cap;
+    id<MTLBuffer> lanczos_tmp_buf;
+    size_t lanczos_tmp_cap;
+    id<MTLBuffer> blur_tmp_buf;
+    size_t blur_tmp_cap;
+    id<MTLBuffer> blur_dst_buf;
+    size_t blur_dst_cap;
 
     // Temporal keyframe cache
     id<MTLBuffer> key_thumb_buf;
@@ -982,9 +1184,13 @@ struct RmbgMetalEngine {
     int has_keyframe;
 
     // Pipelines
-    id<MTLComputePipelineState> pso_preprocess;
+    id<MTLComputePipelineState> pso_lanczos_h;
+    id<MTLComputePipelineState> pso_lanczos_v;
     id<MTLComputePipelineState> pso_conv_in;
     id<MTLComputePipelineState> pso_conv_sg;
+    id<MTLComputePipelineState> pso_conv_halo_n64;
+    id<MTLComputePipelineState> pso_blur_h;
+    id<MTLComputePipelineState> pso_blur_v;
     id<MTLComputePipelineState> pso_conv_out1;
     id<MTLComputePipelineState> pso_maxpool;
     id<MTLComputePipelineState> pso_upsample_v4;
@@ -1033,6 +1239,17 @@ static id<MTLBuffer> ensure_shared_buf(id<MTLDevice> dev, id<MTLBuffer> __strong
     if (*slot && *cap >= need) return *slot;
     size_t alloc = align_up_u64(need, 4096);
     id<MTLBuffer> nb = [dev newBufferWithLength:alloc options:MTLResourceStorageModeShared];
+    if (!nb) return nil;
+    *slot = nb;
+    *cap = alloc;
+    return nb;
+}
+
+static id<MTLBuffer> ensure_private_buf(id<MTLDevice> dev, id<MTLBuffer> __strong *slot, size_t *cap, size_t need) {
+    if (need == 0) need = 16;
+    if (*slot && *cap >= need) return *slot;
+    size_t alloc = align_up_u64(need, 4096);
+    id<MTLBuffer> nb = [dev newBufferWithLength:alloc options:MTLResourceStorageModePrivate];
     if (!nb) return nil;
     *slot = nb;
     *cap = alloc;
@@ -1241,8 +1458,16 @@ int32_t rmbg_metal_open(
         eng->key_thumb_buf = [dev newBufferWithLength:(THUMB_W * THUMB_H * sizeof(float) * 4) options:MTLResourceStorageModePrivate];
 
         char perr[256] = {0};
-        eng->pso_preprocess = make_pso(dev, lib, @"preprocess_rgb_to_nhwc_fp16", perr, sizeof(perr));
-        if (!eng->pso_preprocess) goto pso_fail;
+        eng->pso_lanczos_h = make_pso(dev, lib, @"preprocess_lanczos_h", perr, sizeof(perr));
+        if (!eng->pso_lanczos_h) goto pso_fail;
+        eng->pso_lanczos_v = make_pso(dev, lib, @"preprocess_lanczos_v", perr, sizeof(perr));
+        if (!eng->pso_lanczos_v) goto pso_fail;
+        eng->pso_conv_halo_n64 = make_pso(dev, lib, @"conv2d_halo_direct_n64_fp32", perr, sizeof(perr));
+        if (!eng->pso_conv_halo_n64) goto pso_fail;
+        eng->pso_blur_h = make_pso(dev, lib, @"bg_blur_h_rgba", perr, sizeof(perr));
+        if (!eng->pso_blur_h) goto pso_fail;
+        eng->pso_blur_v = make_pso(dev, lib, @"bg_blur_v_rgba", perr, sizeof(perr));
+        if (!eng->pso_blur_v) goto pso_fail;
         eng->pso_conv_in = make_pso(dev, lib, @"conv2d_in_3ch_fp16", perr, sizeof(perr));
         if (!eng->pso_conv_in) goto pso_fail;
         eng->pso_conv_sg = make_pso(dev, lib, @"conv2d_simdgroup_fp16", perr, sizeof(perr));
@@ -1304,6 +1529,9 @@ void rmbg_metal_close(uint64_t handle) {
         eng->out_rgba_buf = nil;
         eng->out_alpha_buf = nil;
         eng->tmp_alpha_buf = nil;
+        eng->lanczos_tmp_buf = nil;
+        eng->blur_tmp_buf = nil;
+        eng->blur_dst_buf = nil;
         eng->key_thumb_buf = nil;
         eng->key_src_buf = nil;
         eng->key_alpha_buf = nil;
@@ -1371,6 +1599,7 @@ int32_t rmbg_metal_infer(
     uint32_t bg_w,
     uint32_t bg_h,
     uint32_t feather_radius,
+    uint32_t effect_flags,
     uint32_t save_as_keyframe,
     uint8_t *out_rgba,
     uint64_t out_rgba_cap,
@@ -1406,8 +1635,9 @@ int32_t rmbg_metal_infer(
         }
 
         id<MTLBuffer> out_r = ensure_shared_buf(eng->device, &eng->out_rgba_buf, &eng->out_rgba_cap, out_rgba ? rgba_bytes : 16);
+        uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
         id<MTLBuffer> out_a = ensure_shared_buf(eng->device, &eng->out_alpha_buf, &eng->out_alpha_cap,
-                                                (out_alpha || feather_radius > 0 || save_as_keyframe) ? pix_count : 16);
+                                                (out_alpha || feather_radius > 0u || do_decon != 0u || save_as_keyframe != 0u) ? pix_count : 16);
         id<MTLBuffer> tmp_a = (feather_radius > 0)
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
@@ -1435,8 +1665,17 @@ int32_t rmbg_metal_infer(
         }
         pp.max_px_inv = (max_px > 0) ? (1.0f / (float)max_px) : 0.0f;
 
-        [enc setComputePipelineState:eng->pso_preprocess];
+        size_t ltmp_bytes = (size_t)src_h * (size_t)pp.dst_w * 8u;
+        id<MTLBuffer> ltmp = ensure_private_buf(eng->device, &eng->lanczos_tmp_buf, &eng->lanczos_tmp_cap, ltmp_bytes);
+        if (!ltmp) { [enc endEncoding]; return -22; }
+        [enc setComputePipelineState:eng->pso_lanczos_h];
         [enc setBuffer:sbuf offset:0 atIndex:0];
+        [enc setBuffer:ltmp offset:0 atIndex:1];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(pp.dst_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:eng->pso_lanczos_v];
+        [enc setBuffer:ltmp offset:0 atIndex:0];
         [enc setBuffer:eng->slot_bufs[0] offset:0 atIndex:1];
         [enc setBytes:&pp length:sizeof(pp) atIndex:2];
         [enc dispatchThreads:MTLSizeMake(pp.dst_w, pp.dst_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -1475,6 +1714,20 @@ int32_t rmbg_metal_infer(
                     [enc setBytes:&cp length:sizeof(cp) atIndex:4];
                     [enc dispatchThreads:MTLSizeMake(op->w_out, op->h_out, 1)
                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                } else if (op->kh == 3 && op->kw == 3 && op->sh == 1 && op->sw == 1 &&
+                           op->dh == 1 && op->dw == 1 && op->ph == 1 && op->pw == 1 &&
+                           (op->c_out & 63u) == 0u && (op->c_in & 15u) == 0u) {
+                    [enc setComputePipelineState:eng->pso_conv_halo_n64];
+                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
+                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)wt->offset atIndex:1];
+                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)bt->offset atIndex:2];
+                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:3];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
+                    uint32_t tg_x = op->c_out >> 6;
+                    uint32_t tg_y = (op->w_out + 7u) / 8u;
+                    uint32_t tg_z = (op->h_out + 3u) / 4u;
+                    [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, tg_z)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     [enc setComputePipelineState:eng->pso_conv_sg];
                     [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
@@ -1551,15 +1804,43 @@ int32_t rmbg_metal_infer(
             }
         }
 
-        // 3. Stretch + upsample + composite
-        uint32_t need_alpha = (out_alpha != NULL || feather_radius > 0 || save_as_keyframe != 0) ? 1u : 0u;
-        uint32_t need_rgba_now = (out_rgba != NULL && feather_radius == 0) ? 1u : 0u;
+        // 3. Optional background bokeh blur (bg_mode == 3)
+        uint32_t eff_bg_mode = bg_mode;
+        uint32_t eff_bg_w = bg_w, eff_bg_h = bg_h;
+        if (bg_mode == RMBG_BG_BLUR_SOURCE && out_rgba != NULL) {
+            uint32_t br = bg_rgb_packed;
+            if (br < 1u) br = 1u;
+            if (br > 64u) br = 64u;
+            bbuf = ensure_private_buf(eng->device, &eng->blur_dst_buf, &eng->blur_dst_cap, rgba_bytes);
+            id<MTLBuffer> btmp = ensure_private_buf(eng->device, &eng->blur_tmp_buf, &eng->blur_tmp_cap, rgba_bytes);
+            if (!bbuf || !btmp) { [enc endEncoding]; return -23; }
+            BlurParams bp = {src_w, src_h, src_ch, br};
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_blur_h];
+            [enc setBuffer:sbuf offset:0 atIndex:0];
+            [enc setBuffer:btmp offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_blur_v];
+            [enc setBuffer:btmp offset:0 atIndex:0];
+            [enc setBuffer:bbuf offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            eff_bg_mode = RMBG_BG_IMAGE_RGBA;
+            eff_bg_w = src_w; eff_bg_h = src_h;
+        }
+
+        // 4. Stretch + upsample + composite
+        uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u) ? 1u : 0u;
+        uint32_t need_alpha = (out_alpha != NULL || need_post_comp != 0u || save_as_keyframe != 0u) ? 1u : 0u;
+        uint32_t need_rgba_now = (out_rgba != NULL && need_post_comp == 0u) ? 1u : 0u;
         CompositeParams cmp;
         cmp.prob_w = eng->header.input_w; cmp.prob_h = eng->header.input_h;
         cmp.dst_w = src_w; cmp.dst_h = src_h;
         cmp.src_ch = src_ch;
-        cmp.bg_mode = bg_mode; cmp.bg_rgb = bg_rgb_packed;
-        cmp.bg_w = bg_w; cmp.bg_h = bg_h;
+        cmp.bg_mode = eff_bg_mode; cmp.bg_rgb = bg_rgb_packed;
+        cmp.bg_w = eff_bg_w; cmp.bg_h = eff_bg_h;
         cmp.write_rgba = need_rgba_now;
         cmp.write_alpha = need_alpha;
         cmp.stretch = 1u;
@@ -1590,17 +1871,19 @@ int32_t rmbg_metal_infer(
             [enc setBuffer:out_a offset:0 atIndex:1];
             [enc setBytes:&fp length:sizeof(fp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        }
 
-            if (out_rgba) {
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:eng->pso_apply_comp];
-                [enc setBuffer:out_a offset:0 atIndex:0];
-                [enc setBuffer:sbuf offset:0 atIndex:1];
-                [enc setBuffer:bbuf offset:0 atIndex:2];
-                [enc setBuffer:out_r offset:0 atIndex:3];
-                [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            }
+        if (need_post_comp && out_rgba) {
+            cmp.stretch = do_decon;
+            [enc endEncoding];
+            enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:eng->pso_apply_comp];
+            [enc setBuffer:out_a offset:0 atIndex:0];
+            [enc setBuffer:sbuf offset:0 atIndex:1];
+            [enc setBuffer:bbuf offset:0 atIndex:2];
+            [enc setBuffer:out_r offset:0 atIndex:3];
+            [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
 
         if (save_as_keyframe) {
@@ -1697,6 +1980,7 @@ int32_t rmbg_metal_video_delta_refine(
     uint32_t bg_w,
     uint32_t bg_h,
     uint32_t feather_radius,
+    uint32_t effect_flags,
     uint8_t *out_rgba,
     uint64_t out_rgba_cap,
     uint8_t *out_alpha,
@@ -1731,20 +2015,49 @@ int32_t rmbg_metal_video_delta_refine(
         }
 
         id<MTLBuffer> out_r = ensure_shared_buf(eng->device, &eng->out_rgba_buf, &eng->out_rgba_cap, out_rgba ? rgba_bytes : 16);
+        uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
         id<MTLBuffer> out_a = ensure_shared_buf(eng->device, &eng->out_alpha_buf, &eng->out_alpha_cap,
-                                                (out_alpha || feather_radius > 0) ? pix_count : 16);
+                                                (out_alpha || feather_radius > 0u || do_decon != 0u) ? pix_count : 16);
         id<MTLBuffer> tmp_a = (feather_radius > 0)
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
-
-        RefineParams rp = {
-            src_w, src_h, src_ch, bg_mode, bg_rgb_packed, bg_w, bg_h,
-            (out_rgba != NULL && feather_radius == 0) ? 1u : 0u,
-            (out_alpha != NULL || feather_radius > 0) ? 1u : 0u
-        };
+        uint32_t need_post = (feather_radius > 0u || do_decon != 0u) ? 1u : 0u;
+        uint32_t eff_bg_mode = bg_mode;
+        uint32_t eff_bg_w = bg_w, eff_bg_h = bg_h;
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        if (bg_mode == RMBG_BG_BLUR_SOURCE && out_rgba != NULL) {
+            uint32_t br = bg_rgb_packed;
+            if (br < 1u) br = 1u;
+            if (br > 64u) br = 64u;
+            bbuf = ensure_private_buf(eng->device, &eng->blur_dst_buf, &eng->blur_dst_cap, rgba_bytes);
+            id<MTLBuffer> btmp = ensure_private_buf(eng->device, &eng->blur_tmp_buf, &eng->blur_tmp_cap, rgba_bytes);
+            if (!bbuf || !btmp) { [enc endEncoding]; return -23; }
+            BlurParams bp = {src_w, src_h, src_ch, br};
+            [enc setComputePipelineState:eng->pso_blur_h];
+            [enc setBuffer:sbuf offset:0 atIndex:0];
+            [enc setBuffer:btmp offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_blur_v];
+            [enc setBuffer:btmp offset:0 atIndex:0];
+            [enc setBuffer:bbuf offset:0 atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            eff_bg_mode = RMBG_BG_IMAGE_RGBA;
+            eff_bg_w = src_w; eff_bg_h = src_h;
+        }
+
+        RefineParams rp = {
+            src_w, src_h, src_ch, eff_bg_mode, bg_rgb_packed, eff_bg_w, eff_bg_h,
+            (out_rgba != NULL && need_post == 0u) ? 1u : 0u,
+            (out_alpha != NULL || need_post != 0u) ? 1u : 0u
+        };
+
         [enc setComputePipelineState:eng->pso_edge_refine];
         [enc setBuffer:sbuf offset:0 atIndex:0];
         [enc setBuffer:eng->key_src_buf offset:0 atIndex:1];
@@ -1755,9 +2068,8 @@ int32_t rmbg_metal_video_delta_refine(
         [enc setBytes:&rp length:sizeof(rp) atIndex:6];
         [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 
-        if (feather_radius > 0) {
+        if (feather_radius > 0u) {
             FeatherParams fp = {src_w, src_h, feather_radius};
-            CompositeParams cmp = {src_w, src_h, src_w, src_h, src_ch, bg_mode, bg_rgb_packed, bg_w, bg_h, 1, 0, 0};
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             [enc setComputePipelineState:eng->pso_feather_h];
             [enc setBuffer:out_a offset:0 atIndex:0];
@@ -1771,17 +2083,18 @@ int32_t rmbg_metal_video_delta_refine(
             [enc setBuffer:out_a offset:0 atIndex:1];
             [enc setBytes:&fp length:sizeof(fp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-            if (out_rgba) {
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:eng->pso_apply_comp];
-                [enc setBuffer:out_a offset:0 atIndex:0];
-                [enc setBuffer:sbuf offset:0 atIndex:1];
-                [enc setBuffer:bbuf offset:0 atIndex:2];
-                [enc setBuffer:out_r offset:0 atIndex:3];
-                [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            }
+        }
+        if (need_post && out_rgba) {
+            CompositeParams cmp = {src_w, src_h, src_w, src_h, src_ch, eff_bg_mode, bg_rgb_packed, eff_bg_w, eff_bg_h, 1, 0, do_decon};
+            [enc endEncoding];
+            enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:eng->pso_apply_comp];
+            [enc setBuffer:out_a offset:0 atIndex:0];
+            [enc setBuffer:sbuf offset:0 atIndex:1];
+            [enc setBuffer:bbuf offset:0 atIndex:2];
+            [enc setBuffer:out_r offset:0 atIndex:3];
+            [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
         [enc endEncoding];
         [cb commit];

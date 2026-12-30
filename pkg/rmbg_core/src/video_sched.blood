@@ -79,3 +79,11 @@ pub fn TemporalScheduler.total_keyframes(s: TemporalScheduler) -> u64 {
 pub fn TemporalScheduler.total_skipped(s: TemporalScheduler) -> u64 {
     s.skipped
 }
+
+pub fn TemporalScheduler.record_full_frame(mut s: TemporalScheduler) {
+    let idx = s.frame_idx
+    s.frame_idx = idx + 1u64
+    s.last_keyframe_idx = idx
+    s.keyframes = s.keyframes + 1u64
+    s.last_was_keyframe = true
+}

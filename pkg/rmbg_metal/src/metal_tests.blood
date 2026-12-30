@@ -1,0 +1,28 @@
+namespace rmbg.metal
+
+test "metal smoke test runs fp16 kernel" {
+    provide { MetalShim } {
+        let res = run_smoke_test()?
+        assert !res.device_name.is_empty()
+        assert res.fp16_sum == 3.75
+    }
+}
+
+test "metal open rejects missing weights file" {
+    provide { MetalShim } {
+        let rejected = try {
+            let eng = open("/nonexistent/does_not_exist.rmbg")?
+            close(move eng)
+            false
+        } catch {
+            MetalError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "peak_rss_bytes returns positive count" {
+    provide { MetalShim } {
+        assert peak_rss_bytes() > 0u64
+    }
+}

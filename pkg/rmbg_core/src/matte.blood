@@ -221,7 +221,13 @@ pub fn resize_rgb_bilinear_f32(rgb: [u8], src_w: u32, src_h: u32, dst_w: u32, ds
     (norm, info)
 }
 
-pub fn sanitize_alpha_u8(logits: [f32], apply_sigmoid: bool, stretch: bool) -> Vec<u8> {
+@derive(Copy, Eq)
+pub struct AlphaOptions {
+    apply_sigmoid: bool
+    stretch: bool
+}
+
+pub fn sanitize_alpha_u8(logits: [f32], options: AlphaOptions) -> Vec<u8> {
     let n = logits.len()
     if n == 0u64 {
         return Vec.new()
@@ -234,7 +240,7 @@ pub fn sanitize_alpha_u8(logits: [f32], apply_sigmoid: bool, stretch: bool) -> V
         let raw = logits[i]
         let p = if !std.f32.is_finite(raw) {
             0.0
-        } else if apply_sigmoid {
+        } else if options.apply_sigmoid {
             safe_sigmoid(raw)
         } else {
             std.f32.clamp(raw, 0.0, 1.0)
@@ -246,7 +252,7 @@ pub fn sanitize_alpha_u8(logits: [f32], apply_sigmoid: bool, stretch: bool) -> V
     }
 
     let out = std.Vec.zeroed_u8(n)
-    if !stretch {
+    if !options.stretch {
         for i in 0u64..n {
             out[i] = unit_to_u8(probs[i])
         }

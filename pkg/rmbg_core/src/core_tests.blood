@@ -292,7 +292,7 @@ test "sanitize alpha adversarial floats" {
     adv.push(0.0)
     adv.push(1.0)
 
-    let raw = sanitize_alpha_u8(adv.view_of(), false, false)
+    let raw = sanitize_alpha_u8(adv.view_of(), AlphaOptions { apply_sigmoid: false, stretch: false })
     assert raw.len() == 8u64
     assert raw[0] == 0u8
     assert raw[1] == 0u8
@@ -303,7 +303,7 @@ test "sanitize alpha adversarial floats" {
     assert raw[6] == 0u8
     assert raw[7] == 255u8
 
-    let sig = sanitize_alpha_u8(adv.view_of(), true, true)
+    let sig = sanitize_alpha_u8(adv.view_of(), AlphaOptions { apply_sigmoid: true, stretch: true })
     assert sig.len() == 8u64
     assert sig[0] == 0u8
     assert sig[1] == 0u8
@@ -314,13 +314,13 @@ test "sanitize alpha adversarial floats" {
     let tiny: Vec<f32> = Vec.new()
     tiny.push(0.0001)
     tiny.push(0.0005)
-    let suppressed = sanitize_alpha_u8(tiny.view_of(), false, true)
+    let suppressed = sanitize_alpha_u8(tiny.view_of(), AlphaOptions { apply_sigmoid: false, stretch: true })
     assert suppressed[0] == 0u8 && suppressed[1] == 0u8
 
     let flat: Vec<f32> = Vec.new()
     flat.push(0.5)
     flat.push(0.5)
-    let flat_out = sanitize_alpha_u8(flat.view_of(), false, true)
+    let flat_out = sanitize_alpha_u8(flat.view_of(), AlphaOptions { apply_sigmoid: false, stretch: true })
     assert flat_out[0] == 128u8 && flat_out[1] == 128u8
 }
 
@@ -552,4 +552,13 @@ test "image_io gray roundtrip rgb decode and pixel limit" {
 
     let back_rgba = rgb_to_rgba(rgb.pixels.view_of(), 2u32, 2u32)?
     assert back_rgba.len() == 16u64 && back_rgba[3] == 255u8 && back_rgba[15] == 255u8
+}
+
+test "temporal scheduler record_full_frame" {
+    let s = TemporalScheduler.new(15u64, 0.045, 0.15, 0.065)
+    s.record_full_frame()
+    s.record_full_frame()
+    s.record_full_frame()
+    assert s.total_keyframes() == 3u64
+    assert s.total_skipped() == 0u64
 }
