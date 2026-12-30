@@ -22,6 +22,12 @@ struct Config {
     video_frames: u64
     smoke: bool
     show_help: bool
+    format: str
+    trim: bool
+    pad: str
+    canvas: str
+    shadow: bool
+    shadow_opacity: str
 }
 
 priv fn default_config() -> Config {
@@ -47,6 +53,12 @@ priv fn default_config() -> Config {
         video_frames: 0
         smoke: false
         show_help: false
+        format: ""
+        trim: false
+        pad: ""
+        canvas: ""
+        shadow: false
+        shadow_opacity: ""
     }
 }
 
@@ -140,6 +152,27 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
             cfg.video_frames = parse_u64_flag(args[i], "--video-frames")?
+        } else if (a == "--format") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --format" } }
+            cfg.format = args[i].clone()
+        } else if (a == "--trim") {
+            cfg.trim = true
+        } else if (a == "--pad") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --pad" } }
+            cfg.pad = args[i].clone()
+        } else if (a == "--canvas") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --canvas" } }
+            cfg.canvas = args[i].clone()
+        } else if (a == "--shadow") {
+            cfg.shadow = true
+        } else if (a == "--shadow-opacity") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --shadow-opacity" } }
+            cfg.shadow = true
+            cfg.shadow_opacity = args[i].clone()
         } else {
             fail CliError { message: "unknown argument: $a" }
         }

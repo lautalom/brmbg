@@ -29,7 +29,7 @@ priv fn is_video_path(path: str) -> bool {
 
 priv fn is_image_name(name: str) -> bool {
     let ln = lower_ascii(name)
-    ln.ends_with(".jpg") || ln.ends_with(".jpeg") || ln.ends_with(".png")
+    ln.ends_with(".jpg") || ln.ends_with(".jpeg") || ln.ends_with(".png") || ln.ends_with(".webp")
 }
 
 priv fn stem_of(name: str) -> str {
@@ -65,7 +65,7 @@ priv fn make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
 
 priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.lstat(path)?
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
         st.kind == std.sys.FileKind.Dir
     } catch {
         std.sys.IoError { .. } => false
@@ -75,5 +75,191 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { CliError } {
     try { std.sys.Fs.make_dir_all(path)? } catch {
         std.sys.IoError { .. } => fail CliError { message: "failed to create dir: $path" }
+    }
+}
+
+priv const MODEL_FILE: str = "isnet-general-use.fp16.rmbg"
+
+// Where the model is looked for when --model is absent, in order.
+priv fn model_candidates(env_model: Option<str>, exe: Option<str>, xdg: Option<str>, home: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if env_model is .Some(p) {
+        if (!p.is_empty()) { out.push(p.clone()) }
+    }
+    if exe is .Some(p) {
+        out.push(std.path.join(parent_dir(p), MODEL_FILE))
+    }
+    // The XDG spec says to ignore a relative XDG_DATA_HOME.
+    let data_home = ""
+    if xdg is .Some(p) {
+        if (p.starts_with("/")) { data_home = p.clone() }
+    }
+    if (data_home.is_empty()) {
+        if home is .Some(p) {
+            if (!p.is_empty()) { data_home = std.path.join(p, ".local/share") }
+        }
+    }
+    if (!data_home.is_empty()) {
+        out.push(std.path.join(std.path.join(data_home, "brmbg"), MODEL_FILE))
+    }
+    out
+}
+
+priv fn resolve_model(flag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    if (!flag.is_empty()) { return flag.clone() }
+    let exe: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let tried = model_candidates(std.sys.Env.var("BRMBG_MODEL"), exe, std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+    for p in tried {
+        if (file_key(p).is_some()) { return p.clone() }
+    }
+    let msg = "no model found; pass --model <weights.rmbg> or set BRMBG_MODEL. Tried:"
+    for p in tried {
+        msg.push("\n  $p")
+    }
+    fail CliError { message: msg }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let dir = try { std.path.parent(path)? } catch {
+        std.NotFound => "/"
+    }
+    if (dir.is_empty()) { "." } else { dir }
+}
+
+// Identity of the file a path leads to, or None when there is nothing there.
+priv fn file_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some("${st.dev}:${st.inode}:${st.inode_hi}")
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+// Batch output names for `names` (sorted). Names that would collide, ignoring case, become
+// <stem>_<input extension>.<ext>, with _2, _3... appended until unused.
+priv fn plan_output_names(names: [str], ext: str) -> Vec<str> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for nm in names {
+        let key = lower_ascii(stem_of(nm))
+        let seen = counts.lookup(key) ?? 0u64
+        counts.insert(move key, seen + 1u64)
+    }
+    let taken: std.Set<str> = std.Set.new()
+    for nm in names {
+        let key = lower_ascii(stem_of(nm))
+        if ((counts.lookup(key) ?? 0u64) == 1u64) { let _ = taken.insert(move key) }
+    }
+    let out: Vec<str> = []
+    for nm in names {
+        let stem = stem_of(nm)
+        if ((counts.lookup(lower_ascii(stem)) ?? 0u64) == 1u64) {
+            out.push("$stem.$ext")
+            continue
+        }
+        let whole = nm.clone()
+        let src_ext = lower_ascii(whole[stem.len() + 1..whole.len()].clone())
+        let base = "${stem}_$src_ext"
+        let pick = base.clone()
+        let n: u64 = 2
+        while (taken.contains(lower_ascii(pick))) {
+            pick = "${base}_$n"
+            n += 1
+        }
+        let _ = taken.insert(lower_ascii(pick))
+        out.push("$pick.$ext")
+    }
+    out
+}
+
+// "png" or "webp": --format wins, then the output extension, then PNG.
+priv fn output_format(format: str, out_path: str) -> str {
+    if (!format.is_empty()) { return lower_ascii(format) }
+    if (lower_ascii(out_path).ends_with(".webp")) { "webp" } else { "png" }
+}
+
+priv fn has_product_flags(cfg: Config) -> bool {
+    cfg.trim || !cfg.pad.is_empty() || !cfg.canvas.is_empty() || cfg.shadow
+}
+
+priv fn parse_small(val: str, flag: str) -> u32 fails { CliError } {
+    let v = parse_u64_flag(val, flag)?
+    if (v > 16384) { fail CliError { message: "$flag value is too large: $val" } }
+    v.to_u32()
+}
+
+priv fn parse_product(cfg: Config) -> rmbg.core.ProductOptions fails { CliError } {
+    let pad: u32 = 0
+    let percent = cfg.pad.ends_with("%")
+    if (!cfg.pad.is_empty()) {
+        let digits = if (percent) { cfg.pad[0..cfg.pad.len() - 1].clone() } else { cfg.pad.clone() }
+        pad = parse_small(digits, "--pad")?
+        if (percent && pad > 100) { fail CliError { message: "--pad percent must be in 0..=100" } }
+    }
+    let cw: u32 = 0
+    let ch: u32 = 0
+    if (!cfg.canvas.is_empty()) {
+        let parts = lower_ascii(cfg.canvas).split("x")
+        if (parts.len() != 2) { fail CliError { message: "expected --canvas WxH, got ${cfg.canvas}" } }
+        cw = parse_small(parts[0], "--canvas")?
+        ch = parse_small(parts[1], "--canvas")?
+        if (cw == 0 || ch == 0) { fail CliError { message: "--canvas sides must be at least 1" } }
+        if (cw.to_u64() * ch.to_u64() > 64000000) { fail CliError { message: "--canvas is limited to 64 million pixels" } }
+        let short = if (cw < ch) { cw } else { ch }
+        let no_room = if (percent) { pad >= 50 } else { pad.to_u64() * 2 >= short.to_u64() }
+        if (no_room) { fail CliError { message: "--pad ${cfg.pad} leaves no room inside --canvas ${cfg.canvas}" } }
+    }
+    let opacity: f32 = 0.0
+    if (cfg.shadow) {
+        opacity = rmbg.core.DEFAULT_SHADOW_OPACITY
+        if (!cfg.shadow_opacity.is_empty()) {
+            opacity = parse_f32_flag(cfg.shadow_opacity, "--shadow-opacity")?
+            if (!(opacity > 0.0 && opacity <= 1.0)) { fail CliError { message: "--shadow-opacity must be above 0 and at most 1" } }
+        }
+    }
+    rmbg.core.ProductOptions { trim: cfg.trim, pad, pad_percent: percent, canvas_w: cw, canvas_h: ch, shadow_opacity: opacity }
+}
+
+// Rejects flag combinations before the engine is opened.
+priv fn check_output_flags(cfg: Config) needs { std.sys.Fs } fails { CliError } {
+    let _ = parse_product(cfg)?
+    let product = has_product_flags(cfg)
+    let piped = cfg.in_path == "-" || cfg.out_path == "-"
+    let format = lower_ascii(cfg.format)
+    if (!format.is_empty() && format != "png" && format != "webp") {
+        fail CliError { message: "--format must be png or webp" }
+    }
+    if (cfg.raw_alpha_path == "-") {
+        fail CliError { message: "--raw-alpha needs a file path, not -" }
+    }
+    if (cfg.bench) {
+        if (product || piped || !format.is_empty()) {
+            fail CliError { message: "--bench does not take product, --format or - options" }
+        }
+        return
+    }
+    let batch = cfg.in_path != "-" && is_dir(cfg.in_path)
+    if (!batch && cfg.in_path != "-" && is_video_path(cfg.in_path)) {
+        if (product || piped || !format.is_empty()) {
+            fail CliError { message: "--trim, --pad, --canvas, --shadow, --format and - apply to images, not video" }
+        }
+        return
+    }
+    if (batch && cfg.out_path == "-") {
+        fail CliError { message: "--out - cannot be used with a directory of inputs" }
+    }
+    let framed = !cfg.pad.is_empty() || !cfg.canvas.is_empty() || cfg.shadow
+    if (framed && lower_ascii(cfg.bg_arg).starts_with("blur:")) {
+        fail CliError { message: "--bg blur:<r> keeps the source frame; it works with --trim but not --pad, --canvas or --shadow" }
+    }
+    if (!batch && !format.is_empty()) {
+        let low = lower_ascii(cfg.out_path)
+        if ((low.ends_with(".png") && format != "png") || (low.ends_with(".webp") && format != "webp")) {
+            fail CliError { message: "--format $format contradicts the extension of --out ${cfg.out_path}" }
+        }
     }
 }

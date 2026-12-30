@@ -59,6 +59,53 @@ priv fn load_bg(bg_arg: str) -> BgSpec needs { std.sys.Fs } fails { CliError } {
     BgSpec { mode: rmbg.metal.BG_IMAGE_RGBA, rgb_packed: 0, rgba: img.pixels, w: img.w, h: img.h }
 }
 
+priv fn backdrop_of(bg: view BgSpec) -> rmbg.core.BgMode {
+    if (bg.mode == rmbg.metal.BG_SOLID_RGB) {
+        let c = bg.rgb_packed
+        return rmbg.core.BgMode.SolidRgb { r: ((c >> 16) & 255).to_u8(), g: ((c >> 8) & 255).to_u8(), b: (c & 255).to_u8() }
+    }
+    if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) {
+        return rmbg.core.BgMode.Background { rgba: bg.rgba.clone(), w: bg.w, h: bg.h }
+    }
+    rmbg.core.BgMode.Transparent
+}
+
+priv fn read_input(in_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if (in_path == "-") {
+        let bytes = try { std.sys.Stdio.read_all_bytes(1073741824)? } catch {
+            std.sys.IoError { .. } => fail CliError { message: "failed to read an image from stdin" }
+        }
+        return std.bytes.Bytes.into_vec(move bytes)
+    }
+    try { std.sys.Fs.read(in_path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read image: $in_path" }
+    }
+}
+
+priv fn encode_image(rgba: [u8], w: u32, h: u32, format: str) -> Vec<u8> fails { CliError } {
+    if (format == "webp") {
+        return try { rmbg.core.encode_webp_rgba(rgba, w, h)? } catch {
+            rmbg.core.ImageError.PixelLimit { .. } => fail CliError { message: "${w}x${h} is too large for WebP (16384 px per side); use PNG" }
+            e => fail CliError { message: "webp encode failed: $e" }
+        }
+    }
+    try { rmbg.core.encode_png_rgba(rgba, w, h)? } catch {
+        e => fail CliError { message: "png encode failed: $e" }
+    }
+}
+
+priv fn write_output(out_path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        if (out_path == "-") {
+            std.sys.Stdio.write_out(data.view_of())?
+        } else {
+            std.sys.Fs.write(out_path, data)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to write $out_path" }
+    }
+}
+
 priv fn process_image_file(
     engine: view rmbg.metal.MetalEngine,
     cfg: Config,
@@ -69,9 +116,9 @@ priv fn process_image_file(
     open_ms: f64,
 ) -> (u32, u32, f32, f64) needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
     let td0 = std.perf.now_ns()
-    let data = try { std.sys.Fs.read(in_path)? } catch {
-        std.sys.IoError { .. } => fail CliError { message: "failed to read image: $in_path" }
-    }
+    let product = has_product_flags(cfg)
+    let popts = parse_product(cfg)?
+    let data = read_input(in_path)?
     let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
         e => fail CliError { message: "failed to decode $in_path: $e" }
     }
@@ -79,10 +126,14 @@ priv fn process_image_file(
     let pix = img.w.to_u64() * img.h.to_u64()
     let out_rgba = Vec.filled<u8>(pix * 4, 0)
     let want_alpha = !raw_alpha_path.is_empty()
-    let out_alpha = if (want_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
-    let bg_opt: Option<[u8]> = if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) { .Some(bg.rgba.view_of()) } else { .None }
+    let blur = bg.mode == rmbg.metal.BG_BLUR_SOURCE
+    // Blur is composited by the engine; with --trim the result is cropped afterwards.
+    let layered = product && !blur
+    let need_alpha = want_alpha || (product && blur)
+    let out_alpha = if (need_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
+    let bg_opt: Option<[u8]> = if (bg.mode == rmbg.metal.BG_IMAGE_RGBA && !layered) { .Some(bg.rgba.view_of()) } else { .None }
     let opts = rmbg.metal.InferOptions {
-        bg_mode: bg.mode
+        bg_mode: if (layered) { rmbg.metal.BG_TRANSPARENT } else { bg.mode }
         bg_rgb_packed: bg.rgb_packed
         bg_w: bg.w
         bg_h: bg.h
@@ -90,7 +141,7 @@ priv fn process_image_file(
         decontaminate: cfg.decontaminate
         save_as_keyframe: false
         want_rgba: true
-        want_alpha: want_alpha
+        want_alpha: need_alpha
     }
 
     let t0 = std.perf.now_ns()
@@ -101,56 +152,175 @@ priv fn process_image_file(
     }
     let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
 
+    let out_w = img.w
+    let out_h = img.h
+    let tc0 = std.perf.now_ns()
+    if (product) {
+        let found = if (blur) {
+            rmbg.core.mask_bounds(out_alpha.view_of(), img.w, img.h)
+        } else {
+            rmbg.core.alpha_bounds(out_rgba.view_of(), img.w, img.h)
+        }
+        if (found.is_none()) {
+            std.sys.Stdio.eprintln("brmbg warning: no subject found in $in_path")
+        }
+        if (layered) {
+            let shot = try { rmbg.core.render_product(out_rgba.view_of(), img.w, img.h, backdrop_of(bg), popts)? } catch {
+                e => fail CliError { message: "failed to compose $in_path: $e" }
+            }
+            out_w = shot.w
+            out_h = shot.h
+            out_rgba = shot.pixels
+        } else if found is .Some(subject) {
+            let shot = try { rmbg.core.crop_rgba(out_rgba.view_of(), img.w, img.h, subject)? } catch {
+                e => fail CliError { message: "failed to trim $in_path: $e" }
+            }
+            out_w = shot.w
+            out_h = shot.h
+            out_rgba = shot.pixels
+        }
+    }
+
+    let compose_ms = (std.perf.now_ns() - tc0).to_f64() / 1000000.0
     let te0 = std.perf.now_ns()
-    let png = try { rmbg.core.encode_png_rgba(out_rgba, img.w, img.h)? } catch {
-        e => fail CliError { message: "png encode failed: $e" }
-    }
-    try { std.sys.Fs.write(out_path, png)? } catch {
-        std.sys.IoError { .. } => fail CliError { message: "failed to write $out_path" }
-    }
+    let encoded = encode_image(out_rgba.view_of(), out_w, out_h, output_format(cfg.format, out_path))?
+    write_output(out_path, encoded)?
     if (want_alpha) {
-        let apng = try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
-            e => fail CliError { message: "alpha png encode failed: $e" }
+        let afmt = output_format("", raw_alpha_path)
+        let apng = if (afmt == "webp") {
+            encode_image(rmbg.core.gray_to_rgba(out_alpha.view_of()).view_of(), img.w, img.h, afmt)?
+        } else {
+            try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
+                e => fail CliError { message: "alpha png encode failed: $e" }
+            }
         }
-        try { std.sys.Fs.write(raw_alpha_path, apng)? } catch {
-            std.sys.IoError { .. } => fail CliError { message: "failed to write $raw_alpha_path" }
-        }
+        write_output(raw_alpha_path, apng)?
     }
     let encode_ms = (std.perf.now_ns() - te0).to_f64() / 1000000.0
     if (cfg.stats) {
         let rss_mb = rmbg.metal.peak_rss_bytes().to_f64() / 1048576.0
+        if (product) { std.sys.Stdio.eprintln("stats compose=${compose_ms}ms") }
         std.sys.Stdio.eprintln("stats open=${open_ms}ms decode=${decode_ms}ms gpu=${gpu_ms}ms infer_wall=${wall_ms}ms encode=${encode_ms}ms rss=${rss_mb}MiB")
     }
     (img.w, img.h, gpu_ms, wall_ms)
 }
 
-priv fn run_batch(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    ensure_dir(cfg.out_path)?
-    if (!cfg.raw_alpha_dir.is_empty()) {
-        ensure_dir(cfg.raw_alpha_dir)?
+// Writes replace files, so no target may be one of the files being read.
+priv fn refuse_overwrite(inputs: [str], targets: [str]) needs { std.sys.Fs } fails { CliError } {
+    let keys: std.Set<str> = std.Set.new()
+    for p in inputs {
+        if file_key(p) is .Some(k) { let _ = keys.insert(k.clone()) }
     }
+    for t in targets {
+        if file_key(t) is .Some(k) {
+            if (keys.contains(k)) { fail CliError { message: "refusing to overwrite an input: $t" } }
+        }
+    }
+}
+
+// The --bg argument, when it names an image file.
+priv fn bg_inputs(cfg: Config, bg: view BgSpec) -> Vec<str> {
+    if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) { [cfg.bg_arg.clone()] } else { [] }
+}
+
+priv fn same_target(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if (std.path.normalize(a) == std.path.normalize(b)) { return true }
+    if file_key(a) is .Some(ka) {
+        if file_key(b) is .Some(kb) { return ka == kb }
+    }
+    // Neither written yet: the same name in the same directory, however it is spelled.
+    let na = std.path.file_name_view(a)
+    let nb = std.path.file_name_view(b)
+    if na is .Some(x) {
+        if nb is .Some(y) {
+            if (x != y) { return false }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    if file_key(parent_dir(a)) is .Some(da) {
+        if file_key(parent_dir(b)) is .Some(db) { return da == db }
+    }
+    false
+}
+
+priv fn run_single(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    let inputs = bg_inputs(cfg, bg)
+    if (cfg.in_path != "-") { inputs.push(cfg.in_path.clone()) }
+    let targets: Vec<str> = []
+    if (cfg.out_path != "-") { targets.push(cfg.out_path.clone()) }
+    if (!cfg.raw_alpha_path.is_empty()) {
+        targets.push(cfg.raw_alpha_path.clone())
+        if (cfg.out_path != "-" && same_target(cfg.out_path, cfg.raw_alpha_path)) {
+            fail CliError { message: "--out and --raw-alpha are the same file" }
+        }
+    }
+    refuse_overwrite(inputs.view_of(), targets.view_of())?
+    let (w, h, gms, wms) = process_image_file(engine, cfg, cfg.in_path, cfg.out_path, cfg.raw_alpha_path, bg, open_ms)?
+    let line = "${cfg.in_path} (${w}x${h}) -> ${cfg.out_path} gpu=${gms}ms wall=${wms}ms"
+    if (cfg.out_path == "-") {
+        std.sys.Stdio.eprintln(line)
+    } else {
+        write_out_line("$line\n")?
+    }
+    0
+}
+
+priv fn run_batch(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
     let entries = try { std.sys.Fs.list(cfg.in_path)? } catch {
         std.sys.IoError { .. } => fail CliError { message: "failed to list input dir: ${cfg.in_path}" }
     }
     let names: Vec<str> = []
     for e in entries {
-        if (is_image_name(e.name)) {
+        if (e.kind != std.sys.FileKind.Dir && is_image_name(e.name)) {
             names.push(e.name.clone())
         }
     }
     names.sort()
-    for nm in names {
-        let ip = std.path.join(cfg.in_path, nm)
-        let op = std.path.join(cfg.out_path, "${stem_of(nm)}.png")
-        let ap = if (!cfg.raw_alpha_dir.is_empty()) {
-            std.path.join(cfg.raw_alpha_dir, "${stem_of(nm)}.png")
-        } else {
-            ""
+    let masks = !cfg.raw_alpha_dir.is_empty()
+    ensure_dir(cfg.out_path)?
+    if (masks) {
+        ensure_dir(cfg.raw_alpha_dir)?
+        if (same_target(cfg.out_path, cfg.raw_alpha_dir)) {
+            fail CliError { message: "--out and --raw-alpha-dir are the same directory" }
         }
-        let (w, h, gms, wms) = process_image_file(
-            engine, cfg, ip, op, ap, bg, open_ms,
-        )?
-        write_out_line("$nm (${w}x${h}) -> $op gpu=${gms}ms wall=${wms}ms\n")?
     }
-    0
+
+    let format = output_format(cfg.format, "")
+    let outs: Vec<str> = []
+    for nm in plan_output_names(names.view_of(), format) {
+        outs.push(std.path.join(cfg.out_path, nm))
+    }
+    let alphas: Vec<str> = []
+    if (masks) {
+        for nm in plan_output_names(names.view_of(), "png") {
+            alphas.push(std.path.join(cfg.raw_alpha_dir, nm))
+        }
+    }
+    let inputs = bg_inputs(cfg, bg)
+    for nm in names {
+        inputs.push(std.path.join(cfg.in_path, nm))
+    }
+    refuse_overwrite(inputs.view_of(), outs.view_of())?
+    refuse_overwrite(inputs.view_of(), alphas.view_of())?
+
+    let failed: u64 = 0
+    for i in 0u64..names.len() {
+        let nm = names[i].clone()
+        let ip = std.path.join(cfg.in_path, nm)
+        let ap = if (masks) { alphas[i].clone() } else { "" }
+        try {
+            let (w, h, gms, wms) = process_image_file(engine, cfg, ip, outs[i], ap, bg, open_ms)?
+            write_out_line("$nm (${w}x${h}) -> ${outs[i]} gpu=${gms}ms wall=${wms}ms\n")?
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("brmbg error: $message")
+                failed += 1
+            }
+        }
+    }
+    write_out_line("batch: ${names.len() - failed} succeeded, $failed failed\n")?
+    if (failed > 0) { 1 } else { 0 }
 }

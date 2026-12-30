@@ -1,0 +1,180 @@
+namespace rmbg.core
+
+// EXIF orientation from untrusted container bytes. Anything malformed means 1 (upright).
+
+priv fn has_bytes(data: [u8], at: u64, count: u64) -> bool {
+    at <= data.len() && count <= data.len() - at
+}
+
+priv fn tag_at(data: [u8], at: u64, tag: str) -> bool {
+    if !has_bytes(data, at, tag.len()) {
+        return false
+    }
+    for i in 0u64..tag.len() {
+        if data[at + i] != tag.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_uint(data: [u8], at: u64, count: u64, big: bool) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..count {
+        let k = if big { i } else { count - 1u64 - i }
+        v = (v << 8u64) | data[at + k].to_u64()
+    }
+    v
+}
+
+priv fn tiff_orientation(data: [u8], start: u64, len: u64) -> u32 {
+    if !has_bytes(data, start, len) || len < 8u64 {
+        return 1u32
+    }
+    let t = data[start..start + len]
+    let big = tag_at(t, 0u64, "MM")
+    if !big && !tag_at(t, 0u64, "II") {
+        return 1u32
+    }
+    if read_uint(t, 2u64, 2u64, big) != 42u64 {
+        return 1u32
+    }
+    let ifd = read_uint(t, 4u64, 4u64, big)
+    if ifd < 8u64 || !has_bytes(t, ifd, 2u64) {
+        return 1u32
+    }
+    let count = read_uint(t, ifd, 2u64, big)
+    for i in 0u64..count {
+        let entry = ifd + 2u64 + i * 12u64
+        if !has_bytes(t, entry, 12u64) {
+            return 1u32
+        }
+        if read_uint(t, entry, 2u64, big) == 0x0112u64 {
+            let kind = read_uint(t, entry + 2u64, 2u64, big)
+            let n = read_uint(t, entry + 4u64, 4u64, big)
+            if (kind != 3u64 && kind != 4u64) || n != 1u64 {
+                return 1u32
+            }
+            let v = read_uint(t, entry + 8u64, if kind == 3u64 { 2u64 } else { 4u64 }, big)
+            return if v >= 1u64 && v <= 8u64 { v.to_u32() } else { 1u32 }
+        }
+    }
+    1u32
+}
+
+// PNG and WebP writers sometimes keep the JPEG "Exif\0\0" prefix inside the chunk.
+priv fn chunk_orientation(data: [u8], start: u64, len: u64) -> u32 {
+    if len >= 6u64 && tag_at(data, start, "Exif\x00\x00") {
+        return tiff_orientation(data, start + 6u64, len - 6u64)
+    }
+    tiff_orientation(data, start, len)
+}
+
+priv fn jpeg_orientation(data: [u8]) -> u32 {
+    let at: u64 = 2u64
+    while has_bytes(data, at, 2u64) {
+        if data[at] != 0xFFu8 {
+            return 1u32
+        }
+        let marker = data[at + 1u64]
+        if marker == 0xFFu8 {
+            at = at + 1u64
+            continue
+        }
+        if marker == 0xDAu8 || marker == 0xD9u8 {
+            return 1u32
+        }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            at = at + 2u64
+            continue
+        }
+        if !has_bytes(data, at + 2u64, 2u64) {
+            return 1u32
+        }
+        let len = read_uint(data, at + 2u64, 2u64, true)
+        if len < 2u64 || !has_bytes(data, at + 2u64, len) {
+            return 1u32
+        }
+        if marker == 0xE1u8 && len >= 8u64 && tag_at(data, at + 4u64, "Exif\x00\x00") {
+            return tiff_orientation(data, at + 10u64, len - 8u64)
+        }
+        at = at + 2u64 + len
+    }
+    1u32
+}
+
+priv fn png_orientation(data: [u8]) -> u32 {
+    let at: u64 = 8u64
+    while has_bytes(data, at, 8u64) {
+        let len = read_uint(data, at, 4u64, true)
+        if tag_at(data, at + 4u64, "IEND") || !has_bytes(data, at + 8u64, len + 4u64) {
+            return 1u32
+        }
+        if tag_at(data, at + 4u64, "eXIf") {
+            return chunk_orientation(data, at + 8u64, len)
+        }
+        at = at + 12u64 + len
+    }
+    1u32
+}
+
+priv fn webp_orientation(data: [u8]) -> u32 {
+    let at: u64 = 12u64
+    while has_bytes(data, at, 8u64) {
+        let len = read_uint(data, at + 4u64, 4u64, false)
+        if !has_bytes(data, at + 8u64, len) {
+            return 1u32
+        }
+        if tag_at(data, at, "EXIF") {
+            return chunk_orientation(data, at + 8u64, len)
+        }
+        at = at + 8u64 + len + (len & 1u64)
+    }
+    1u32
+}
+
+pub fn exif_orientation(data: [u8]) -> u32 {
+    if is_jpeg(data) {
+        jpeg_orientation(data)
+    } else if is_png(data) {
+        png_orientation(data)
+    } else if is_webp(data) {
+        webp_orientation(data)
+    } else {
+        1u32
+    }
+}
+
+// Returns the upright image for EXIF orientation 2..=8; anything else is returned unchanged.
+pub fn orient_rgba(move img: RgbaImage, orientation: u32) -> RgbaImage {
+    if orientation < 2u32 || orientation > 8u32 {
+        return img
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let swap = orientation >= 5u32
+    let ow = if swap { h } else { w }
+    let oh = if swap { w } else { h }
+    let out = std.Vec.zeroed_u8(ow * oh * 4u64)
+    let src = img.pixels.view_of()
+    for y in 0u64..oh {
+        for x in 0u64..ow {
+            let (sx, sy) = match orientation {
+                2u32 => (w - 1u64 - x, y)
+                3u32 => (w - 1u64 - x, h - 1u64 - y)
+                4u32 => (x, h - 1u64 - y)
+                5u32 => (y, x)
+                6u32 => (y, h - 1u64 - x)
+                7u32 => (w - 1u64 - y, h - 1u64 - x)
+                _ => (w - 1u64 - y, x)
+            }
+            let s = (sy * w + sx) * 4u64
+            let d = (y * ow + x) * 4u64
+            out[d] = src[s]
+            out[d + 1u64] = src[s + 1u64]
+            out[d + 2u64] = src[s + 2u64]
+            out[d + 3u64] = src[s + 3u64]
+        }
+    }
+    RgbaImage { w: ow.to_u32(), h: oh.to_u32(), pixels: out }
+}

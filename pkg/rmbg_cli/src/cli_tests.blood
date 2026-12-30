@@ -71,3 +71,58 @@ test "path helpers" {
     assert pad3_u64(42u64) == "042"
     assert pad3_u64(150u64) == "150"
 }
+
+test "batch output names only disambiguate colliding inputs" {
+    let names: Vec<str> = ["A.JPG", "a.jpg", "a.png", "a_jpg.webp", "b.jpeg"]
+    let out = plan_output_names(names.view_of(), "png")
+    let want: Vec<str> = ["A_jpg.png", "a_jpg_2.png", "a_png.png", "a_jpg.png", "b.png"]
+    // a_jpg.webp keeps its name, so the colliding a.jpg pair must avoid it.
+    assert out[3] == "a_jpg.png"
+    assert out[0] == "A_jpg_2.png" && out[1] == "a_jpg_3.png" && out[2] == want[2] && out[4] == want[4]
+    for i in 0u64..out.len() {
+        for j in 0u64..i {
+            assert lower_ascii(out[i]) != lower_ascii(out[j])
+        }
+    }
+    let pair: Vec<str> = ["a.jpg", "a.png"]
+    let w = plan_output_names(pair.view_of(), "webp")
+    assert w[0] == "a_jpg.webp" && w[1] == "a_png.webp"
+}
+
+test "product flags parse and reject nonsense" {
+    let args: Vec<str> = ["--trim", "--pad", "5%", "--canvas", "800x600", "--shadow", "--format", "webp"]
+    let p = parse_product(parse_args(args)?)?
+    assert p.trim && p.pad == 5u32 && p.pad_percent && p.canvas_w == 800u32 && p.canvas_h == 600u32
+    assert p.shadow_opacity > 0.3 && p.shadow_opacity < 0.4
+    let bad: Vec<Vec<str>> = [
+        ["--pad", "-1"],
+        ["--canvas", "800"],
+        ["--canvas", "0x5"],
+        ["--canvas", "100x100", "--pad", "50"],
+        ["--shadow-opacity", "2"],
+    ]
+    for k in 0u64..bad.len() {
+        let cfg = parse_args(bad[k].view_of())?
+        let rejected = try {
+            let _ = parse_product(cfg)?
+            false
+        } catch {
+            CliError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "output format and model search order" {
+    assert output_format("", "a.WEBP") == "webp"
+    assert output_format("", "a.jpg") == "png"
+    assert output_format("webp", "-") == "webp"
+    let all = model_candidates(.Some("/e/m.rmbg"), .Some("/opt/bin/brmbg"), .Some("/x"), .Some("/home/u"))
+    assert all.len() == 3u64
+    assert all[0] == "/e/m.rmbg"
+    assert all[1] == "/opt/bin/isnet-general-use.fp16.rmbg"
+    assert all[2] == "/x/brmbg/isnet-general-use.fp16.rmbg"
+    let fallback = model_candidates(.None, .None, .Some("relative"), .Some("/home/u"))
+    assert fallback.len() == 1u64
+    assert fallback[0] == "/home/u/.local/share/brmbg/isnet-general-use.fp16.rmbg"
+}

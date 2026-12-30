@@ -11,7 +11,7 @@ priv fn run_with_engine(engine: view rmbg.metal.MetalEngine, cfg: Config, open_m
         fail CliError { message: "missing required --in and --out" }
     }
 
-    if (is_dir(cfg.in_path)) {
+    if (cfg.in_path != "-" && is_dir(cfg.in_path)) {
         return run_batch(engine, cfg, bg, open_ms)?
     }
 
@@ -25,14 +25,12 @@ priv fn run_with_engine(engine: view rmbg.metal.MetalEngine, cfg: Config, open_m
         return 0
     }
 
-    let (w, h, gms, wms) = process_image_file(engine, cfg, cfg.in_path, cfg.out_path, cfg.raw_alpha_path, bg, open_ms)?
-    write_out_line("${cfg.in_path} (${w}x${h}) -> ${cfg.out_path} gpu=${gms}ms wall=${wms}ms\n")?
-    0
+    run_single(engine, cfg, bg, open_ms)?
 }
 
-priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
+priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
     if (cfg.show_help) {
-        let msg = "Usage:\n  brmbg --model weights.rmbg --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--raw-alpha mask.png] [--stats]\n  brmbg --model weights.rmbg --in photos_dir --out out_dir\n  brmbg --model weights.rmbg --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.045] [--edge-thresh 0.065] [--cut-thresh 0.15] [--keyframe-interval 15] [--raw-alpha-dir dir]\n  brmbg --model weights.rmbg --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\n"
+        let msg = "Usage:\n  brmbg [--model weights.rmbg] --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--raw-alpha mask.png] [--stats]\n  brmbg [--model weights.rmbg] --in photos_dir --out out_dir [--format png|webp] [--raw-alpha-dir dir]\n  brmbg [--model weights.rmbg] --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.045] [--edge-thresh 0.065] [--cut-thresh 0.15] [--keyframe-interval 15] [--raw-alpha-dir dir]\n  brmbg [--model weights.rmbg] --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\nImages and batches:\n  --out x.webp or --format webp     lossless WebP instead of PNG\n  --trim                            crop to the subject\n  --pad N|N%                        add a margin\n  --canvas WxH                      fit the subject, centered, into an exact size (may upscale)\n  --shadow [--shadow-opacity 0.35]  soft drop shadow\n  --in - / --out -                  read from stdin / write the image to stdout\nWithout --model: $$BRMBG_MODEL, then isnet-general-use.fp16.rmbg next to the program, then in $$XDG_DATA_HOME/brmbg (~/.local/share/brmbg)\n"
         write_out_line(msg)?
         return 0
     }
@@ -43,11 +41,10 @@ priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pr
         write_out_line("core=${rmbg.core.version()} device=${res.device_name} fp16_sum=${res.fp16_sum}\n")?
         return 0
     }
-    if (cfg.model_path.is_empty()) {
-        fail CliError { message: "missing required --model <weights.rmbg>" }
-    }
+    check_output_flags(cfg)?
+    let model_path = resolve_model(cfg.model_path)?
     if (cfg.verify_weights) {
-        let raw = try { std.sys.Fs.read(cfg.model_path)? } catch {
+        let raw = try { std.sys.Fs.read(model_path)? } catch {
             std.sys.IoError { .. } => fail CliError { message: "failed to read weights for verification" }
         }
         let _ = try { rmbg.core.parse_manifest(raw, true)? } catch {
@@ -56,7 +53,7 @@ priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pr
     }
 
     let t_open = std.perf.now_ns()
-    let engine = try { rmbg.metal.open(cfg.model_path)? } catch {
+    let engine = try { rmbg.metal.open(model_path)? } catch {
         e => fail CliError { message: "failed to open Metal engine: $e" }
     }
     let open_ms = (std.perf.now_ns() - t_open).to_f64() / 1000000.0
