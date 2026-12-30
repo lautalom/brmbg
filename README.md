@@ -15,7 +15,7 @@ v0.1.0 measurements:
 | Video FPS (1080p, `--delta-skip`) | **8.24 FPS** (`4.75` full) | **17.21 FPS** (`11.90` full) | 6.05 FPS | 1.48 FPS |
 | Peak RSS (full bench run) | **169 MiB** | **409 MiB** | 2,742 MiB | 3,147 MiB |
 
-Linux Vulkan and macOS Metal match within 1/255 max pixel difference across all 5 test photos (`IoU 0.9992-0.999996`, `MAE <= 0.000043`). The v2 code on `main` has been built and tested on Linux only; its numbers are in [BENCHMARKS.md](BENCHMARKS.md#v2-on-linux-unreleased). See [BENCHMARKS.md](BENCHMARKS.md) for per-photo results, methodology, and zero-network verification.
+Linux Vulkan and macOS Metal match within 1/255 max pixel difference across all 5 test photos (`IoU 0.9992-0.999996`, `MAE <= 0.000043`). The table shows v0.1.0; numbers for the unreleased v2 code are in [BENCHMARKS.md](BENCHMARKS.md#v2-unreleased). See [BENCHMARKS.md](BENCHMARKS.md) for per-photo results, methodology, and zero-network verification.
 
 ## Install
 

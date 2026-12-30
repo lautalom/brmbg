@@ -1,6 +1,6 @@
 # Benchmarks
 
-All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`). Everything outside [v2 on Linux](#v2-on-linux-unreleased) describes v0.1.0.
+All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`). Everything outside [v2](#v2-unreleased) describes v0.1.0.
 
 ![Visual comparison of rembg CPU, brmbg cutouts, studio bokeh plus color decontamination, and 10x amplified alpha error](bench/results/showcase_contact_sheet.png)
 
@@ -101,9 +101,9 @@ Comparing v1 (8x8 block diff + bilateral refine) vs v2 (4x4 sub-block peak diff 
 
 v2 keeps the default quality-oriented thresholds (`--motion-thresh 0.045 --edge-thresh 0.065 --cut-thresh 0.15 --keyframe-interval 15`). Raise `--cut-thresh` for a higher skip ratio when speed matters more than worst-case fast-motion IoU.
 
-## v2 on Linux (unreleased)
+## v2 (unreleased)
 
-Measured on 2026-12-30 on the Radeon 890M, one run per figure. The Metal port of the v2 GPU code has not been compiled or run. Raw log: [bench/results/rmbg_blood_linux_v2.jsonl](bench/results/rmbg_blood_linux_v2.jsonl).
+Measured on 2026-12-30, one run per figure, on the Radeon 890M unless a row says otherwise. Raw Linux log: [bench/results/rmbg_blood_linux_v2.jsonl](bench/results/rmbg_blood_linux_v2.jsonl).
 
 v0.1.0 was rerun the same evening for the speed comparison. Both versions were faster than in the tables above; the cause was not investigated.
 
@@ -114,6 +114,32 @@ v0.1.0 was rerun the same evening for the speed comparison. Both versions were f
 | Keyframes / skipped | 196 / 104 | 163 / 137 |
 
 The v2 binary is 1,759,728 bytes (v0.1.0: 1,210,864). Cold start was 175-192 ms and the single-photo median 144-150 ms. Peak RSS for the full bench run was 170 MiB. PNG cutouts of the five photos are byte-identical to v0.1.0 when no v2 options are used.
+
+### Apple M6
+
+Same clip, decoded and encoded to H.264 MP4 on a solid background, so these are not comparable with the no-encode table above.
+
+| 300-frame 1080p clip, H.264 output | v0.1.0 | v2 |
+| --- | ---: | ---: |
+| Full | 11.65 FPS | 11.21 FPS |
+| `--delta-skip` | 16.90 FPS | 17.54 FPS |
+| Keyframes / skipped | 196 / 104 | 163 / 137 |
+
+The v2 binary is 1,218,802 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
+
+Largest difference between Linux and Mac masks, in 8-bit levels:
+
+| Mode | Input | Max difference |
+| --- | --- | ---: |
+| Default | 5 photos | 1 |
+| `--refine-edges` | 5 photos | 10 |
+| Full, `--delta-skip` | first 60 video frames | 1 |
+| `--smooth` | first 60 video frames | 16 |
+| `--delta-skip --smooth --refine-edges --feather 2` | first 60 video frames | 2 |
+
+At most 0.0001% of the pixels in any mask differ by more than 8 levels. `--smooth` rounds motion to whole pixels, so a vector that lands exactly between two pixels can go either way on a different compiler.
+
+`bench/check_video.sh` passes on the Mac. `bench/check_images.sh` needs ImageMagick, which that Mac does not have, so it ran on Linux with each `brmbg` call sent to the Mac; the six model-lookup cases were run there by hand.
 
 ### Delta-skip quality
 
@@ -158,7 +184,7 @@ Real photos gain less. Window frames in `04_busy_street.jpg` and earrings in `01
 
 1. `blood check`: `ok: check` (macOS and Linux).
 2. `blood lint`: `ok: 0 lint findings` (macOS and Linux).
-3. `blood test`: `31/31` passed on macOS Metal and `31/31` passed on Linux Radeon 890M Vulkan (24 core, 3 GPU backend, 4 CLI).
+3. `blood test`: `53/53` passed on macOS Metal and on Linux Radeon 890M Vulkan.
 4. `package.blood` capabilities omit `.Net` across all three packages:
    - `pkg/rmbg_core/package.blood`: `caps: []`, `test_caps: []`, `Dep { name: "image", source: .Blood, caps: [] }`
    - `pkg/rmbg_metal/package.blood`: `caps: []`, `test_caps: []`, `ffi: Ffi { symbols: ["rmbg_metal_*"], ... }`
