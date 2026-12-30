@@ -32,7 +32,7 @@ priv fn run_with_engine(engine: view rmbg.metal.MetalEngine, cfg: Config, open_m
 
 priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
     if (cfg.show_help) {
-        let msg = "Usage:\n  brmbg --model weights.rmbg --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--raw-alpha mask.png] [--stats]\n  brmbg --model weights.rmbg --in photos_dir --out out_dir\n  brmbg --model weights.rmbg --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.045] [--edge-thresh 0.065] [--cut-thresh 0.15] [--keyframe-interval 15] [--raw-alpha-dir dir]\n  brmbg --model weights.rmbg --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\n"
+        let msg = "Usage:\n  brmbg --model weights.rmbg --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--raw-alpha mask.png] [--stats]\n  brmbg --model weights.rmbg --in photos_dir --out out_dir\n  brmbg --model weights.rmbg --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.045] [--edge-thresh 0.065] [--cut-thresh 0.15] [--keyframe-interval 15] [--raw-alpha-dir dir] [--codec auto|prores|vp9|qtrle|h264] [--video-frames N]\n  brmbg --model weights.rmbg --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\n"
         write_out_line(msg)?
         return 0
     }
@@ -54,6 +54,8 @@ priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pr
             e => fail CliError { message: "weight manifest verification failed: $e" }
         }
     }
+
+    check_video_request(cfg)?
 
     let t_open = std.perf.now_ns()
     let engine = try { rmbg.metal.open(cfg.model_path)? } catch {
