@@ -11,5 +11,10 @@ Package {
             c_flags: ["-O3", "-fobjc-arc"]
             frameworks: ["Metal", "Foundation"]
         }
+        linux: Link {
+            c_sources: ["csrc/vulkan_engine.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-O3"]
+        }
     }
 }

@@ -1,0 +1,41 @@
+brmbg
+Copyright 2026 Lautaro Lombardi
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The weights file (isnet-general-use.fp16.rmbg) is a converted copy of:
+
+- ISNet-general-use from xuebinqin/DIS (distributed via danielgatis/rembg
+  releases, md5: fc16ebd8b0c10d971d3513d564d01e29), Apache License 2.0.
+  https://github.com/xuebinqin/DIS
+  Changes: BatchNorm layers folded into convolutions, weights converted to
+  FP16, and tensors packed into the .rmbg v1 binary format.
+
+The release binaries include the Blood runtime and standard library
+(including pkg/image), Copyright (c) 2026 Anomaly, MIT License.
+https://github.com/anomalyco/blood
+
+The Linux Vulkan backend compiles against bundled Khronos Vulkan Headers
+(pkg/rmbg_metal/csrc/vulkan and pkg/rmbg_metal/csrc/vk_video, tag v1.3.296),
+Copyright 2015-2024 The Khronos Group Inc., Apache License 2.0.
+https://github.com/KhronosGroup/Vulkan-Headers
+
+MIT License (for the Blood runtime and standard library):
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

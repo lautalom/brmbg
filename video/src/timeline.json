@@ -1,0 +1,33 @@
+{
+  "fps": 60,
+  "framesPerBeat": 36,
+  "scenes": [
+    { "id": "hook", "beats": 13 },
+    { "id": "title", "beats": 9 },
+    { "id": "size", "beats": 11 },
+    { "id": "photo", "beats": 11 },
+    { "id": "race", "beats": 17 },
+    { "id": "network", "beats": 10 },
+    { "id": "modes", "beats": 14 },
+    { "id": "end", "beats": 15 }
+  ],
+  "lines": [
+    { "scene": "hook", "at": 1.5, "voice": "af_heart", "say": "Look.", "show": "Look." },
+    { "scene": "hook", "at": 4.0, "voice": "af_heart", "say": "This cutout came from an eight hundred and two kilobyte program.", "show": "This cutout came from an 802 kilobyte program." },
+    { "scene": "title", "at": 0.75, "voice": "af_heart", "say": "This is B R M B G.", "show": "brmbg" },
+    { "scene": "title", "at": 4.75, "voice": "af_heart", "say": "Background removal for Mac and Linux.", "show": "Background removal for Mac and Linux" },
+    { "scene": "size", "at": 0.75, "voice": "af_heart", "say": "Python rem B G needs three hundred and forty-two megabytes.", "show": "Python rembg needs 342 MB." },
+    { "scene": "size", "at": 7.75, "voice": "af_heart", "say": "This needs less than one.", "show": "This needs less than one." },
+    { "scene": "photo", "at": 1.0, "voice": "af_heart", "say": "Eighty-six milliseconds on Mac. Two hundred and eighty-six milliseconds on Linux.", "show": "86 ms on Mac. 286 ms on Linux." },
+    { "scene": "race", "at": 0.75, "voice": "af_heart", "say": "Three hundred frames of ten eighty p video.", "show": "300 frames of 1080p video." },
+    { "scene": "race", "at": 5.25, "voice": "af_heart", "say": "Delta skipping skips still frames on the GPU.", "show": "Delta skipping skips still frames on the GPU." },
+    { "scene": "race", "at": 10.0, "voice": "af_heart", "say": "Seventeen frames per second. Seven times less memory.", "show": "17.2 FPS. 7.7x less memory." },
+    { "scene": "network", "at": 0.75, "voice": "af_heart", "say": "It never touches the network. The compiler checks.", "show": "It never touches the network. The compiler checks." },
+    { "scene": "modes", "at": 0.75, "voice": "am_michael", "say": "Transparent PNG.", "show": "Transparent PNG." },
+    { "scene": "modes", "at": 3.75, "voice": "af_bella", "say": "GPU bokeh blur.", "show": "GPU bokeh blur." },
+    { "scene": "modes", "at": 6.75, "voice": "am_fenrir", "say": "Edge decontamination.", "show": "Edge decontamination." },
+    { "scene": "modes", "at": 10.25, "voice": "af_heart", "say": "Mac and Linux.", "show": "Mac and Linux." },
+    { "scene": "end", "at": 1.5, "voice": "af_heart", "say": "One native binary. Offline by construction.", "show": "One native binary. Offline by construction." },
+    { "scene": "end", "at": 7.75, "voice": "af_heart", "say": "Built in Blood.", "show": "Built in Blood." }
+  ]
+}

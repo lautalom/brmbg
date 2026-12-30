@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a 5x5 contact sheet comparing rembg vs rmbg.blood cutouts, bokeh+decon, and |alpha diff| x10."""
+"""Render a 5x5 contact sheet comparing rembg vs brmbg cutouts, bokeh+decon, and |alpha diff| x10."""
 import re
 import subprocess
 from pathlib import Path
@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "bench" / "assets"
 REF_DIR = ROOT / "bench" / "ref_masks" / "photos"
 OUT_IMG = ROOT / "bench" / "results" / "showcase_contact_sheet.png"
-BIN = ROOT / "rmbg.blood"
+BIN = ROOT / "brmbg"
 MODEL = ROOT / "weights" / "isnet-general-use.fp16.rmbg"
 
 TMP = Path("/tmp/rmbg_showcase")
@@ -20,7 +20,7 @@ TMP = Path("/tmp/rmbg_showcase")
 
 photos = sorted(ASSETS.glob("0*.jpg"))
 
-# Run rmbg.blood transparent + raw alpha batch
+# Run brmbg transparent + raw alpha batch
 res1 = subprocess.run([
     str(BIN), "--model", str(MODEL), "--in", str(ASSETS),
     "--out", str(TMP / "cut"), "--raw-alpha-dir", str(TMP / "alpha"),
@@ -31,7 +31,7 @@ for line in res1.stdout.splitlines():
     if m:
         gpu_times[m.group(1)] = float(m.group(2))
 
-# Run rmbg.blood studio bokeh + foreground decontamination batch
+# Run brmbg studio bokeh + foreground decontamination batch
 subprocess.run([
     str(BIN), "--model", str(MODEL), "--in", str(ASSETS),
     "--out", str(TMP / "bokeh"), "--bg", "blur:14", "--decontaminate",
@@ -89,11 +89,11 @@ draw = ImageDraw.Draw(sheet)
 headers = [
     "Original",
     "rembg CPU (checker)",
-    "rmbg.blood (checker)",
-    "rmbg.blood bokeh+decon",
+    "brmbg (checker)",
+    "brmbg bokeh+decon",
     "|alpha diff| x10",
 ]
-draw.text((12, 13), "rmbg.blood vs rembg", fill=(235, 238, 244), font=font_b)
+draw.text((12, 13), "brmbg vs rembg", fill=(235, 238, 244), font=font_b)
 for c, htxt in enumerate(headers):
     x = LBL_W + c * CW + 12
     draw.text((x, 14), htxt, fill=(195, 202, 214), font=font)

@@ -8,7 +8,13 @@ bench/assets/*.png
 bench/ref_masks/
 bench/.venv/
 rmbg.blood
+brmbg
 rmbg_smoke
 *.o
 *.dSYM/
 .DS_Store
+video/node_modules/
+video/out/
+video/public/generated/
+video/public/media/
+pkg/rmbg_metal/csrc/spirv/

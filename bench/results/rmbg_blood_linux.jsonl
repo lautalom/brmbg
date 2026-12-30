@@ -1,0 +1,13 @@
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":266.1492614746094,"wall_ms":280.095429}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":227.5945587158203,"wall_ms":228.63381}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":206.38710021972656,"wall_ms":209.625841}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":298.8013000488281,"wall_ms":322.890639}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":286.3052978515625,"wall_ms":340.942917}
+{"tool":"rmbg.blood","model":"isnet-general-use-fp16","mode":"full","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":374.37977,"single_image_median_ms":280.095429,"single_image_mean_ms":276.43772720000004,"video_frames":300,"video_total_s":63.214865937,"video_fps":4.7457191525009375,"keyframes":300,"skipped":0,"skip_ratio":0.0,"peak_rss_bytes":176992256,"peak_rss_mb":168.79296875}
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":270.2887268066406,"wall_ms":286.00681}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":244.13482666015625,"wall_ms":245.294199}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":201.94650268554688,"wall_ms":204.855874}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":312.4739685058594,"wall_ms":337.947262}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":293.7810974121094,"wall_ms":343.427155}
+{"tool":"rmbg.blood","model":"isnet-general-use-fp16","mode":"delta-skip","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":349.54542100000003,"single_image_median_ms":286.00681,"single_image_mean_ms":283.50626,"video_frames":300,"video_total_s":36.390459181,"video_fps":8.243919058779959,"keyframes":196,"skipped":104,"skip_ratio":0.3466666666666667,"peak_rss_bytes":177205248,"peak_rss_mb":168.99609375}
+{"kind": "cold_start_e2e_cli", "image": "02_product.jpg", "wall_ms": 226.89}
