@@ -22,6 +22,7 @@ struct Config {
     video_frames: u64
     smoke: bool
     show_help: bool
+    refine_edges: bool
 }
 
 priv fn default_config() -> Config {
@@ -47,6 +48,7 @@ priv fn default_config() -> Config {
         video_frames: 0
         smoke: false
         show_help: false
+        refine_edges: false
     }
 }
 
@@ -140,6 +142,8 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
             cfg.video_frames = parse_u64_flag(args[i], "--video-frames")?
+        } else if (a == "--refine-edges") {
+            cfg.refine_edges = true
         } else {
             fail CliError { message: "unknown argument: $a" }
         }

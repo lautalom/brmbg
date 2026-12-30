@@ -185,6 +185,7 @@ priv fn process_video(
         save_as_keyframe: cfg.delta_skip
         want_rgba: write_out
         want_alpha: want_alpha
+        refine_edges: cfg.refine_edges
     }
     let carry = std.bytes.Bytes.with_capacity(frame_in_bytes)
     let frame_idx: u64 = 0

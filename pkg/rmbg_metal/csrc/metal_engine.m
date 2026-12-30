@@ -130,6 +130,17 @@ typedef struct {
 } CompositeParams;
 
 typedef struct {
+    uint32_t prob_w, prob_h;
+    uint32_t src_w, src_h, src_ch;
+    uint32_t stretch;
+    float max_px_inv;
+} RefineDownParams;
+
+typedef struct {
+    uint32_t w, h;
+} RefineGridParams;
+
+typedef struct {
     uint32_t w, h, radius;
 } FeatherParams;
 
@@ -195,6 +206,17 @@ static const char *kMetalSource =
 "    uint write_rgba;\n"
 "    uint write_alpha;\n"
 "    uint stretch;\n"
+"};\n"
+"\n"
+"struct RefineDownParams {\n"
+"    uint prob_w, prob_h;\n"
+"    uint src_w, src_h, src_ch;\n"
+"    uint stretch;\n"
+"    float max_px_inv;\n"
+"};\n"
+"\n"
+"struct RefineGridParams {\n"
+"    uint w, h;\n"
 "};\n"
 "\n"
 "struct FeatherParams {\n"
@@ -841,6 +863,271 @@ static const char *kMetalSource =
 "    }\n"
 "}\n"
 "\n"
+"// Edge refinement (--refine-edges), all on the prob_w x prob_h grid:\n"
+"// guide+prob -> local fg/bg color estimate -> weighted guided filter fit -> mean of the coefficients.\n"
+"constant int REFINE_GATE_R = 3;\n"
+"constant int REFINE_COLOR_R = 4;\n"
+"constant float REFINE_VAR_WEIGHT = 1.0f;\n"
+"constant float REFINE_CONF_FLOOR = 5e-3f;\n"
+"constant float REFINE_MISS_WEIGHT = 8.0f;\n"
+"constant float REFINE_EPS = 1e-3f;\n"
+"constant float REFINE_W_FLOOR = 0.1f;\n"
+"constant float REFINE_GAIN = 1.1f;\n"
+"constant float REFINE_TRUST_LO = 0.2f;\n"
+"constant float REFINE_TRUST_HI = 0.7f;\n"
+"\n"
+"kernel void refine_down(\n"
+"    device const float *prob [[buffer(0)]],\n"
+"    device const uint *mm [[buffer(1)]],\n"
+"    device const uchar *src [[buffer(2)]],\n"
+"    device float4 *low [[buffer(3)]],\n"
+"    constant RefineDownParams &p [[buffer(4)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.prob_w || gid.y >= p.prob_h) return;\n"
+"    float fx = float(p.src_w) / float(p.prob_w);\n"
+"    float fy = float(p.src_h) / float(p.prob_h);\n"
+"    float xa = float(gid.x) * fx, xb = float(gid.x + 1u) * fx;\n"
+"    float ya = float(gid.y) * fy, yb = float(gid.y + 1u) * fy;\n"
+"    int x1 = min(int(ceil(xb)), int(p.src_w));\n"
+"    int y1 = min(int(ceil(yb)), int(p.src_h));\n"
+"    float3 acc = float3(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    for (int y = int(ya); y < y1; y++) {\n"
+"        float wy = min(float(y + 1), yb) - max(float(y), ya);\n"
+"        for (int x = int(xa); x < x1; x++) {\n"
+"            float w = wy * (min(float(x + 1), xb) - max(float(x), xa));\n"
+"            uint off = (uint(y) * p.src_w + uint(x)) * p.src_ch;\n"
+"            acc += w * float3(float(src[off]), float(src[off + 1u]), float(src[off + 2u]));\n"
+"            wsum += w;\n"
+"        }\n"
+"    }\n"
+"    acc *= p.max_px_inv / max(wsum, 1e-6f);\n"
+"    uint idx = gid.y * p.prob_w + gid.x;\n"
+"    float pv = stretch_prob(prob[idx], ordered_to_float(mm[0]), ordered_to_float(mm[1]), p.stretch);\n"
+"    low[idx] = float4(acc, pv);\n"
+"}\n"
+"\n"
+"kernel void refine_color(\n"
+"    device const float4 *low [[buffer(0)]],\n"
+"    device float2 *q [[buffer(1)]],\n"
+"    constant RefineGridParams &p [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.w || gid.y >= p.h) return;\n"
+"    int2 hi_xy = int2(int(p.w) - 1, int(p.h) - 1);\n"
+"    uint idx = gid.y * p.w + gid.x;\n"
+"    float4 c = low[idx];\n"
+"\n"
+"    // Gate: zero where the network is confidently flat, so those pixels stay bilinear.\n"
+"    float lo = c.w, hi = c.w;\n"
+"    for (int dy = -REFINE_GATE_R; dy <= REFINE_GATE_R; dy++) {\n"
+"        for (int dx = -REFINE_GATE_R; dx <= REFINE_GATE_R; dx++) {\n"
+"            int2 n = clamp(int2(gid) + int2(dx, dy), int2(0), hi_xy);\n"
+"            float pv = low[uint(n.y) * p.w + uint(n.x)].w;\n"
+"            lo = min(lo, pv);\n"
+"            hi = max(hi, pv);\n"
+"        }\n"
+"    }\n"
+"    float gate = clamp((hi - lo - 0.05f) / 0.25f, 0.0f, 1.0f);\n"
+"    if (gate <= 0.0f) {\n"
+"        q[idx] = float2(c.w, 0.0f);\n"
+"        return;\n"
+"    }\n"
+"\n"
+"    float sf = 0.0f, sb = 0.0f, qf = 0.0f, qb = 0.0f;\n"
+"    float3 mf = float3(0.0f), mb = float3(0.0f);\n"
+"    for (int dy = -REFINE_COLOR_R; dy <= REFINE_COLOR_R; dy++) {\n"
+"        for (int dx = -REFINE_COLOR_R; dx <= REFINE_COLOR_R; dx++) {\n"
+"            int2 n = clamp(int2(gid) + int2(dx, dy), int2(0), hi_xy);\n"
+"            float4 v = low[uint(n.y) * p.w + uint(n.x)];\n"
+"            float f = v.w * v.w;\n"
+"            float b = (1.0f - v.w) * (1.0f - v.w);\n"
+"            f *= f;\n"
+"            b *= b;\n"
+"            float3 d = v.rgb - c.rgb;\n"
+"            float d2 = dot(d, d);\n"
+"            sf += f;\n"
+"            sb += b;\n"
+"            mf += f * d;\n"
+"            mb += b * d;\n"
+"            qf += f * d2;\n"
+"            qb += b * d2;\n"
+"        }\n"
+"    }\n"
+"    float out_p = c.w;\n"
+"    float trust = 0.0f;\n"
+"    const float area = float((2 * REFINE_COLOR_R + 1) * (2 * REFINE_COLOR_R + 1));\n"
+"    if (sf > 1e-3f * area && sb > 1e-3f * area) {\n"
+"        mf /= sf;\n"
+"        mb /= sb;\n"
+"        float vf = max(qf / sf - dot(mf, mf), 0.0f);\n"
+"        float vb = max(qb / sb - dot(mb, mb), 0.0f);\n"
+"        float3 d = mf - mb;\n"
+"        float d2 = dot(d, d);\n"
+"        float alpha = clamp(dot(-mb, d) / max(d2, 1e-5f), 0.0f, 1.0f);\n"
+"        // How far this pixel's color sits from the fg-bg line: a third color means the model is wrong here.\n"
+"        float3 miss = -mb - alpha * d;\n"
+"        float conf = d2 / (d2 + REFINE_VAR_WEIGHT * (vf + vb) + REFINE_MISS_WEIGHT * dot(miss, miss) + REFINE_CONF_FLOOR);\n"
+"        out_p = c.w + gate * conf * (alpha - c.w);\n"
+"        // Similar foreground and background colors: keep bilinear instead of guessing.\n"
+"        trust = smoothstep(REFINE_TRUST_LO, REFINE_TRUST_HI, conf);\n"
+"    }\n"
+"    q[idx] = float2(out_p, gate * trust);\n"
+"}\n"
+"\n"
+"kernel void refine_fit(\n"
+"    device const float4 *low [[buffer(0)]],\n"
+"    device const float2 *q [[buffer(1)]],\n"
+"    device float4 *ab [[buffer(2)]],\n"
+"    constant RefineGridParams &p [[buffer(3)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.w || gid.y >= p.h) return;\n"
+"    int2 hi_xy = int2(int(p.w) - 1, int(p.h) - 1);\n"
+"\n"
+"    float sw = 0.0f, mp = 0.0f;\n"
+"    float3 mI = float3(0.0f);\n"
+"    for (int dy = -1; dy <= 1; dy++) {\n"
+"        for (int dx = -1; dx <= 1; dx++) {\n"
+"            int2 n = clamp(int2(gid) + int2(dx, dy), int2(0), hi_xy);\n"
+"            uint i = uint(n.y) * p.w + uint(n.x);\n"
+"            float pv = q[i].x;\n"
+"            float t = 2.0f * pv - 1.0f;\n"
+"            float w = REFINE_W_FLOOR + (1.0f - REFINE_W_FLOOR) * t * t;\n"
+"            sw += w;\n"
+"            mp += w * pv;\n"
+"            mI += w * low[i].rgb;\n"
+"        }\n"
+"    }\n"
+"    mp /= sw;\n"
+"    mI /= sw;\n"
+"\n"
+"    float3 cov = float3(0.0f);\n"
+"    float rr = 0.0f, rg = 0.0f, rb = 0.0f, gg = 0.0f, gb = 0.0f, bb = 0.0f;\n"
+"    for (int dy = -1; dy <= 1; dy++) {\n"
+"        for (int dx = -1; dx <= 1; dx++) {\n"
+"            int2 n = clamp(int2(gid) + int2(dx, dy), int2(0), hi_xy);\n"
+"            uint i = uint(n.y) * p.w + uint(n.x);\n"
+"            float pv = q[i].x;\n"
+"            float t = 2.0f * pv - 1.0f;\n"
+"            float w = (REFINE_W_FLOOR + (1.0f - REFINE_W_FLOOR) * t * t) / sw;\n"
+"            float3 d = low[i].rgb - mI;\n"
+"            cov += w * (pv - mp) * d;\n"
+"            rr += w * d.r * d.r;\n"
+"            rg += w * d.r * d.g;\n"
+"            rb += w * d.r * d.b;\n"
+"            gg += w * d.g * d.g;\n"
+"            gb += w * d.g * d.b;\n"
+"            bb += w * d.b * d.b;\n"
+"        }\n"
+"    }\n"
+"    // LDLt solve of (Sigma + eps I) a = cov\n"
+"    float d0 = rr + REFINE_EPS;\n"
+"    float l10 = rg / d0, l20 = rb / d0;\n"
+"    float d1 = max(gg + REFINE_EPS - l10 * rg, REFINE_EPS);\n"
+"    float l21 = (gb - l20 * rg) / d1;\n"
+"    float d2 = max(bb + REFINE_EPS - l20 * rb - l21 * l21 * d1, REFINE_EPS);\n"
+"    float z0 = cov.r;\n"
+"    float z1 = cov.g - l10 * z0;\n"
+"    float z2 = cov.b - l20 * z0 - l21 * z1;\n"
+"    float ab_b = z2 / d2;\n"
+"    float ab_g = z1 / d1 - l21 * ab_b;\n"
+"    float ab_r = z0 / d0 - l10 * ab_g - l20 * ab_b;\n"
+"    float3 a = float3(ab_r, ab_g, ab_b);\n"
+"    ab[gid.y * p.w + gid.x] = float4(a, mp - dot(a, mI));\n"
+"}\n"
+"\n"
+"kernel void refine_mean(\n"
+"    device const float4 *ab [[buffer(0)]],\n"
+"    device float4 *mean_ab [[buffer(1)]],\n"
+"    constant RefineGridParams &p [[buffer(2)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.w || gid.y >= p.h) return;\n"
+"    int2 hi_xy = int2(int(p.w) - 1, int(p.h) - 1);\n"
+"    float4 acc = float4(0.0f);\n"
+"    for (int dy = -1; dy <= 1; dy++) {\n"
+"        for (int dx = -1; dx <= 1; dx++) {\n"
+"            int2 n = clamp(int2(gid) + int2(dx, dy), int2(0), hi_xy);\n"
+"            acc += ab[uint(n.y) * p.w + uint(n.x)];\n"
+"        }\n"
+"    }\n"
+"    mean_ab[gid.y * p.w + gid.x] = acc * (1.0f / 9.0f);\n"
+"}\n"
+"\n"
+"kernel void stretch_and_composite_refine_rgba(\n"
+"    device const float *prob [[buffer(0)]],\n"
+"    device const uint *mm [[buffer(1)]],\n"
+"    device const uchar *src [[buffer(2)]],\n"
+"    device const uchar *bg [[buffer(3)]],\n"
+"    device uchar *out_rgba [[buffer(4)]],\n"
+"    device uchar *out_alpha [[buffer(5)]],\n"
+"    constant CompositeParams &p [[buffer(6)]],\n"
+"    device const float4 *ab_low [[buffer(7)]],\n"
+"    device const float2 *q [[buffer(8)]],\n"
+"    constant float &max_px_inv [[buffer(9)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
+"    float mi = ordered_to_float(mm[0]);\n"
+"    float ma = ordered_to_float(mm[1]);\n"
+"    float sy = (float(gid.y) + 0.5f) * (float(p.prob_h) / float(p.dst_h)) - 0.5f;\n"
+"    float sx = (float(gid.x) + 0.5f) * (float(p.prob_w) / float(p.dst_w)) - 0.5f;\n"
+"    sy = clamp(sy, 0.0f, float(p.prob_h - 1u));\n"
+"    sx = clamp(sx, 0.0f, float(p.prob_w - 1u));\n"
+"    uint y0 = uint(floor(sy));\n"
+"    uint x0 = uint(floor(sx));\n"
+"    uint y1 = min(y0 + 1u, p.prob_h - 1u);\n"
+"    uint x1 = min(x0 + 1u, p.prob_w - 1u);\n"
+"    float wy = sy - float(y0);\n"
+"    float wx = sx - float(x0);\n"
+"    float v00 = stretch_prob(prob[y0 * p.prob_w + x0], mi, ma, p.stretch);\n"
+"    float v01 = stretch_prob(prob[y0 * p.prob_w + x1], mi, ma, p.stretch);\n"
+"    float v10 = stretch_prob(prob[y1 * p.prob_w + x0], mi, ma, p.stretch);\n"
+"    float v11 = stretch_prob(prob[y1 * p.prob_w + x1], mi, ma, p.stretch);\n"
+"    float top = v00 + (v01 - v00) * wx;\n"
+"    float bot = v10 + (v11 - v10) * wx;\n"
+"    float a = clamp(top + (bot - top) * wy, 0.0f, 1.0f);\n"
+"    uint i00 = y0 * p.prob_w + x0, i01 = y0 * p.prob_w + x1;\n"
+"    uint i10 = y1 * p.prob_w + x0, i11 = y1 * p.prob_w + x1;\n"
+"    float g = mix(mix(q[i00].y, q[i01].y, wx), mix(q[i10].y, q[i11].y, wx), wy);\n"
+"    if (g > 0.0f) {\n"
+"        float4 ab = mix(mix(ab_low[i00], ab_low[i01], wx), mix(ab_low[i10], ab_low[i11], wx), wy);\n"
+"        uint off = (gid.y * p.dst_w + gid.x) * p.src_ch;\n"
+"        float3 I = float3(float(src[off]), float(src[off + 1u]), float(src[off + 2u])) * max_px_inv;\n"
+"        float qv = clamp((dot(ab.xyz, I) + ab.w - 0.5f) * REFINE_GAIN + 0.5f, 0.0f, 1.0f);\n"
+"        a = clamp(a + (qv - a) * g, 0.0f, 1.0f);\n"
+"    }\n"
+"    uchar au = uchar(clamp(rint(a * 255.0f), 0.0f, 255.0f));\n"
+"    uint idx = gid.y * p.dst_w + gid.x;\n"
+"    if (p.write_alpha) out_alpha[idx] = au;\n"
+"    if (p.write_rgba) {\n"
+"        uint s_off = idx * p.src_ch;\n"
+"        uint o_off = idx * 4u;\n"
+"        uchar sr = src[s_off];\n"
+"        uchar sg = src[s_off + 1u];\n"
+"        uchar sb = src[s_off + 2u];\n"
+"        if (p.bg_mode == 0u) {\n"
+"            out_rgba[o_off] = sr; out_rgba[o_off+1] = sg; out_rgba[o_off+2] = sb; out_rgba[o_off+3] = au;\n"
+"        } else {\n"
+"            float br, bgc, bb;\n"
+"            if (p.bg_mode == 1u) {\n"
+"                br = float((p.bg_rgb >> 16) & 0xFFu);\n"
+"                bgc = float((p.bg_rgb >> 8) & 0xFFu);\n"
+"                bb = float(p.bg_rgb & 0xFFu);\n"
+"            } else {\n"
+"                float bsx = (float(gid.x) + 0.5f) * (float(p.bg_w) / float(p.dst_w)) - 0.5f;\n"
+"                float bsy = (float(gid.y) + 0.5f) * (float(p.bg_h) / float(p.dst_h)) - 0.5f;\n"
+"                br = sample_src_ch(bg, p.bg_w, p.bg_h, 4u, bsx, bsy, 0);\n"
+"                bgc = sample_src_ch(bg, p.bg_w, p.bg_h, 4u, bsx, bsy, 1);\n"
+"                bb = sample_src_ch(bg, p.bg_w, p.bg_h, 4u, bsx, bsy, 2);\n"
+"            }\n"
+"            float af = float(au) / 255.0f;\n"
+"            float inv = 1.0f - af;\n"
+"            out_rgba[o_off]   = uchar(clamp(rint(float(sr) * af + br * inv), 0.0f, 255.0f));\n"
+"            out_rgba[o_off+1] = uchar(clamp(rint(float(sg) * af + bgc * inv), 0.0f, 255.0f));\n"
+"            out_rgba[o_off+2] = uchar(clamp(rint(float(sb) * af + bb * inv), 0.0f, 255.0f));\n"
+"            out_rgba[o_off+3] = 255;\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
 "kernel void feather_alpha_h_u8(\n"
 "    device const uchar *in_a [[buffer(0)]],\n"
 "    device uchar *out_a [[buffer(1)]],\n"
@@ -1173,6 +1460,8 @@ struct RmbgMetalEngine {
     size_t blur_tmp_cap;
     id<MTLBuffer> blur_dst_buf;
     size_t blur_dst_cap;
+    id<MTLBuffer> refine_buf;
+    size_t refine_cap;
 
     // Temporal keyframe cache
     id<MTLBuffer> key_thumb_buf;
@@ -1206,6 +1495,11 @@ struct RmbgMetalEngine {
     id<MTLComputePipelineState> pso_build_thumb;
     id<MTLComputePipelineState> pso_frame_diff;
     id<MTLComputePipelineState> pso_edge_refine;
+    id<MTLComputePipelineState> pso_refine_down;
+    id<MTLComputePipelineState> pso_refine_color;
+    id<MTLComputePipelineState> pso_refine_fit;
+    id<MTLComputePipelineState> pso_refine_mean;
+    id<MTLComputePipelineState> pso_composite_refine;
 
     char last_err[512];
 };
@@ -1502,6 +1796,16 @@ int32_t rmbg_metal_open(
         if (!eng->pso_frame_diff) goto pso_fail;
         eng->pso_edge_refine = make_pso(dev, lib, @"temporal_edge_refine", perr, sizeof(perr));
         if (!eng->pso_edge_refine) goto pso_fail;
+        eng->pso_refine_down = make_pso(dev, lib, @"refine_down", perr, sizeof(perr));
+        if (!eng->pso_refine_down) goto pso_fail;
+        eng->pso_refine_color = make_pso(dev, lib, @"refine_color", perr, sizeof(perr));
+        if (!eng->pso_refine_color) goto pso_fail;
+        eng->pso_refine_fit = make_pso(dev, lib, @"refine_fit", perr, sizeof(perr));
+        if (!eng->pso_refine_fit) goto pso_fail;
+        eng->pso_refine_mean = make_pso(dev, lib, @"refine_mean", perr, sizeof(perr));
+        if (!eng->pso_refine_mean) goto pso_fail;
+        eng->pso_composite_refine = make_pso(dev, lib, @"stretch_and_composite_refine_rgba", perr, sizeof(perr));
+        if (!eng->pso_composite_refine) goto pso_fail;
 
         *out_handle = (uint64_t)(uintptr_t)eng;
         return 0;
@@ -1532,6 +1836,7 @@ void rmbg_metal_close(uint64_t handle) {
         eng->lanczos_tmp_buf = nil;
         eng->blur_tmp_buf = nil;
         eng->blur_dst_buf = nil;
+        eng->refine_buf = nil;
         eng->key_thumb_buf = nil;
         eng->key_src_buf = nil;
         eng->key_alpha_buf = nil;
@@ -1642,6 +1947,16 @@ int32_t rmbg_metal_infer(
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
         if (!out_r || !out_a || !tmp_a) return -4;
+        uint32_t do_refine = (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u ? 1u : 0u;
+        id<MTLBuffer> rbuf = nil;
+        if (do_refine) {
+            size_t refine_bytes = (size_t)eng->header.input_w * (size_t)eng->header.input_h * 40u;
+            rbuf = ensure_private_buf(eng->device, &eng->refine_buf, &eng->refine_cap, refine_bytes);
+            if (!rbuf) {
+                set_err(eng->last_err, sizeof(eng->last_err), "failed allocating edge refinement buffer");
+                return -2;
+            }
+        }
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1845,8 +2160,49 @@ int32_t rmbg_metal_infer(
         cmp.write_alpha = need_alpha;
         cmp.stretch = 1u;
 
+        NSUInteger refine_n = (NSUInteger)eng->header.input_w * (NSUInteger)eng->header.input_h;
+        NSUInteger refine_q = refine_n * 16u, refine_ab = refine_q + refine_n * 8u;
+        if (do_refine) {
+            MTLSize grid = MTLSizeMake(cmp.prob_w, cmp.prob_h, 1);
+            MTLSize tg = MTLSizeMake(16, 16, 1);
+            RefineDownParams dp = {cmp.prob_w, cmp.prob_h, src_w, src_h, src_ch, 1u, pp.max_px_inv};
+            RefineGridParams gp = {cmp.prob_w, cmp.prob_h};
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_refine_down];
+            [enc setBuffer:eng->slot_bufs[eng->final_slot] offset:0 atIndex:0];
+            [enc setBuffer:eng->minmax_buf offset:0 atIndex:1];
+            [enc setBuffer:sbuf offset:0 atIndex:2];
+            [enc setBuffer:rbuf offset:0 atIndex:3];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_refine_color];
+            [enc setBuffer:rbuf offset:0 atIndex:0];
+            [enc setBuffer:rbuf offset:refine_q atIndex:1];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_refine_fit];
+            [enc setBuffer:rbuf offset:0 atIndex:0];
+            [enc setBuffer:rbuf offset:refine_q atIndex:1];
+            [enc setBuffer:rbuf offset:refine_ab atIndex:2];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:eng->pso_refine_mean];
+            [enc setBuffer:rbuf offset:refine_ab atIndex:0];
+            [enc setBuffer:rbuf offset:0 atIndex:1];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        }
+
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:eng->pso_composite];
+        [enc setComputePipelineState:do_refine ? eng->pso_composite_refine : eng->pso_composite];
+        if (do_refine) {
+            [enc setBuffer:rbuf offset:0 atIndex:7];
+            [enc setBuffer:rbuf offset:refine_q atIndex:8];
+            [enc setBytes:&pp.max_px_inv length:sizeof(pp.max_px_inv) atIndex:9];
+        }
         [enc setBuffer:eng->slot_bufs[eng->final_slot] offset:0 atIndex:0];
         [enc setBuffer:eng->minmax_buf offset:0 atIndex:1];
         [enc setBuffer:sbuf offset:0 atIndex:2];

@@ -26,3 +26,24 @@ test "peak_rss_bytes returns positive count" {
         assert peak_rss_bytes() > 0u64
     }
 }
+
+test "effect_flags keeps one bit per effect" {
+    let base = InferOptions {
+        bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0, feather_radius: 0,
+        decontaminate: false, save_as_keyframe: false, want_rgba: true, want_alpha: false,
+        refine_edges: false,
+    }
+    assert effect_flags(base) == 0u32
+    let refine = InferOptions {
+        bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0, feather_radius: 0,
+        decontaminate: false, save_as_keyframe: false, want_rgba: true, want_alpha: false,
+        refine_edges: true,
+    }
+    assert effect_flags(refine) == EFFECT_REFINE_EDGES
+    let both = InferOptions {
+        bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0, feather_radius: 0,
+        decontaminate: true, save_as_keyframe: false, want_rgba: true, want_alpha: false,
+        refine_edges: true,
+    }
+    assert effect_flags(both) == 3u32
+}

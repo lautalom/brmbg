@@ -23,6 +23,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) buffer HalfBuf { fl
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Half4Buf { f16vec4 v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatBuf { float v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UintBuf { uint v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Vec2Buf { vec2 v; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Vec4Buf { vec4 v; };
 
 float load_u8(U8Buf buf, uint idx) {
     return float(uint(buf[idx].v));
@@ -761,7 +763,223 @@ float stretch_prob(float p, float mi, float ma, uint do_stretch) {
     return clamp((p - mi) / diff, 0.0, 1.0);
 }
 
-#ifdef STRETCH_COMPOSITE
+// Edge refinement (--refine-edges), all on the prob_w x prob_h grid:
+// guide+prob -> local fg/bg color estimate -> weighted guided filter fit -> mean of the coefficients.
+#define REFINE_GATE_R 3
+#define REFINE_COLOR_R 4
+#define REFINE_VAR_WEIGHT 1.0
+#define REFINE_CONF_FLOOR 5e-3
+#define REFINE_MISS_WEIGHT 8.0
+#define REFINE_EPS 1e-3
+#define REFINE_W_FLOOR 0.1
+#define REFINE_GAIN 1.1
+#define REFINE_TRUST_LO 0.2
+#define REFINE_TRUST_HI 0.7
+
+#ifdef REFINE_DOWN
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t prob, mm, src, low;
+    uint prob_w, prob_h;
+    uint src_w, src_h, src_ch;
+    uint stretch;
+    float max_px_inv;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.prob_w || gid.y >= pc.prob_h) return;
+    FloatBuf P = FloatBuf(pc.prob);
+    UintBuf MM = UintBuf(pc.mm);
+    U8Buf S = U8Buf(pc.src);
+    Vec4Buf L = Vec4Buf(pc.low);
+    float fx = float(pc.src_w) / float(pc.prob_w);
+    float fy = float(pc.src_h) / float(pc.prob_h);
+    float xa = float(gid.x) * fx, xb = float(gid.x + 1u) * fx;
+    float ya = float(gid.y) * fy, yb = float(gid.y + 1u) * fy;
+    int x1 = min(int(ceil(xb)), int(pc.src_w));
+    int y1 = min(int(ceil(yb)), int(pc.src_h));
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = int(ya); y < y1; y++) {
+        float wy = min(float(y + 1), yb) - max(float(y), ya);
+        for (int x = int(xa); x < x1; x++) {
+            float w = wy * (min(float(x + 1), xb) - max(float(x), xa));
+            uint off = (uint(y) * pc.src_w + uint(x)) * pc.src_ch;
+            acc += w * vec3(load_u8(S, off), load_u8(S, off + 1u), load_u8(S, off + 2u));
+            wsum += w;
+        }
+    }
+    acc *= pc.max_px_inv / max(wsum, 1e-6);
+    uint idx = gid.y * pc.prob_w + gid.x;
+    float p = stretch_prob(P[idx].v, ordered_to_float(MM[0].v), ordered_to_float(MM[1].v), pc.stretch);
+    L[idx].v = vec4(acc, p);
+}
+#endif
+
+#ifdef REFINE_COLOR
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t low, q;
+    uint w, h;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) return;
+    Vec4Buf L = Vec4Buf(pc.low);
+    Vec2Buf Q = Vec2Buf(pc.q);
+    ivec2 hi_xy = ivec2(int(pc.w) - 1, int(pc.h) - 1);
+    uint idx = gid.y * pc.w + gid.x;
+    vec4 c = L[idx].v;
+
+    // Gate: zero where the network is confidently flat, so those pixels stay bilinear.
+    float lo = c.w, hi = c.w;
+    for (int dy = -REFINE_GATE_R; dy <= REFINE_GATE_R; dy++) {
+        for (int dx = -REFINE_GATE_R; dx <= REFINE_GATE_R; dx++) {
+            ivec2 n = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), hi_xy);
+            float p = L[uint(n.y) * pc.w + uint(n.x)].v.w;
+            lo = min(lo, p);
+            hi = max(hi, p);
+        }
+    }
+    float gate = clamp((hi - lo - 0.05) / 0.25, 0.0, 1.0);
+    if (gate <= 0.0) {
+        Q[idx].v = vec2(c.w, 0.0);
+        return;
+    }
+
+    float sf = 0.0, sb = 0.0, qf = 0.0, qb = 0.0;
+    vec3 mf = vec3(0.0), mb = vec3(0.0);
+    for (int dy = -REFINE_COLOR_R; dy <= REFINE_COLOR_R; dy++) {
+        for (int dx = -REFINE_COLOR_R; dx <= REFINE_COLOR_R; dx++) {
+            ivec2 n = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), hi_xy);
+            vec4 v = L[uint(n.y) * pc.w + uint(n.x)].v;
+            float f = v.w * v.w;
+            float b = (1.0 - v.w) * (1.0 - v.w);
+            f *= f;
+            b *= b;
+            vec3 d = v.rgb - c.rgb;
+            float d2 = dot(d, d);
+            sf += f;
+            sb += b;
+            mf += f * d;
+            mb += b * d;
+            qf += f * d2;
+            qb += b * d2;
+        }
+    }
+    float out_p = c.w;
+    float trust = 0.0;
+    const float area = float((2 * REFINE_COLOR_R + 1) * (2 * REFINE_COLOR_R + 1));
+    if (sf > 1e-3 * area && sb > 1e-3 * area) {
+        mf /= sf;
+        mb /= sb;
+        float vf = max(qf / sf - dot(mf, mf), 0.0);
+        float vb = max(qb / sb - dot(mb, mb), 0.0);
+        vec3 d = mf - mb;
+        float d2 = dot(d, d);
+        float alpha = clamp(dot(-mb, d) / max(d2, 1e-5), 0.0, 1.0);
+        // How far this pixel's color sits from the fg-bg line: a third color means the model is wrong here.
+        vec3 miss = -mb - alpha * d;
+        float conf = d2 / (d2 + REFINE_VAR_WEIGHT * (vf + vb) + REFINE_MISS_WEIGHT * dot(miss, miss) + REFINE_CONF_FLOOR);
+        out_p = c.w + gate * conf * (alpha - c.w);
+        // Similar foreground and background colors: keep bilinear instead of guessing.
+        trust = smoothstep(REFINE_TRUST_LO, REFINE_TRUST_HI, conf);
+    }
+    Q[idx].v = vec2(out_p, gate * trust);
+}
+#endif
+
+#ifdef REFINE_FIT
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t low, q, ab;
+    uint w, h;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) return;
+    Vec4Buf L = Vec4Buf(pc.low);
+    Vec2Buf Q = Vec2Buf(pc.q);
+    Vec4Buf AB = Vec4Buf(pc.ab);
+    ivec2 hi_xy = ivec2(int(pc.w) - 1, int(pc.h) - 1);
+
+    float sw = 0.0, mp = 0.0;
+    vec3 mI = vec3(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 n = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), hi_xy);
+            uint i = uint(n.y) * pc.w + uint(n.x);
+            float p = Q[i].v.x;
+            float t = 2.0 * p - 1.0;
+            float w = REFINE_W_FLOOR + (1.0 - REFINE_W_FLOOR) * t * t;
+            sw += w;
+            mp += w * p;
+            mI += w * L[i].v.rgb;
+        }
+    }
+    mp /= sw;
+    mI /= sw;
+
+    vec3 cov = vec3(0.0);
+    float rr = 0.0, rg = 0.0, rb = 0.0, gg = 0.0, gb = 0.0, bb = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 n = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), hi_xy);
+            uint i = uint(n.y) * pc.w + uint(n.x);
+            float p = Q[i].v.x;
+            float t = 2.0 * p - 1.0;
+            float w = (REFINE_W_FLOOR + (1.0 - REFINE_W_FLOOR) * t * t) / sw;
+            vec3 d = L[i].v.rgb - mI;
+            cov += w * (p - mp) * d;
+            rr += w * d.r * d.r;
+            rg += w * d.r * d.g;
+            rb += w * d.r * d.b;
+            gg += w * d.g * d.g;
+            gb += w * d.g * d.b;
+            bb += w * d.b * d.b;
+        }
+    }
+    // LDLt solve of (Sigma + eps I) a = cov
+    float d0 = rr + REFINE_EPS;
+    float l10 = rg / d0, l20 = rb / d0;
+    float d1 = max(gg + REFINE_EPS - l10 * rg, REFINE_EPS);
+    float l21 = (gb - l20 * rg) / d1;
+    float d2 = max(bb + REFINE_EPS - l20 * rb - l21 * l21 * d1, REFINE_EPS);
+    float z0 = cov.r;
+    float z1 = cov.g - l10 * z0;
+    float z2 = cov.b - l20 * z0 - l21 * z1;
+    float ab_b = z2 / d2;
+    float ab_g = z1 / d1 - l21 * ab_b;
+    float ab_r = z0 / d0 - l10 * ab_g - l20 * ab_b;
+    vec3 a = vec3(ab_r, ab_g, ab_b);
+    AB[gid.y * pc.w + gid.x].v = vec4(a, mp - dot(a, mI));
+}
+#endif
+
+#ifdef REFINE_MEAN
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant, scalar) uniform Push {
+    uint64_t ab, mean;
+    uint w, h;
+} pc;
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.w || gid.y >= pc.h) return;
+    Vec4Buf AB = Vec4Buf(pc.ab);
+    Vec4Buf M = Vec4Buf(pc.mean);
+    ivec2 hi_xy = ivec2(int(pc.w) - 1, int(pc.h) - 1);
+    vec4 acc = vec4(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 n = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), hi_xy);
+            acc += AB[uint(n.y) * pc.w + uint(n.x)].v;
+        }
+    }
+    M[gid.y * pc.w + gid.x].v = acc * (1.0 / 9.0);
+}
+#endif
+
+#if defined(STRETCH_COMPOSITE) || defined(STRETCH_COMPOSITE_REFINE)
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant, scalar) uniform Push {
     uint64_t prob, mm, src, bg, out_rgba, out_alpha;
@@ -771,6 +989,10 @@ layout(push_constant, scalar) uniform Push {
     uint bg_mode, bg_rgb;
     uint bg_w, bg_h;
     uint write_rgba, write_alpha, stretch;
+#ifdef STRETCH_COMPOSITE_REFINE
+    uint64_t ab, gate;
+    float max_px_inv;
+#endif
 } pc;
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
@@ -801,6 +1023,20 @@ void main() {
     float top = v00 + (v01 - v00) * wx;
     float bot = v10 + (v11 - v10) * wx;
     float a = clamp(top + (bot - top) * wy, 0.0, 1.0);
+#ifdef STRETCH_COMPOSITE_REFINE
+    Vec4Buf AB = Vec4Buf(pc.ab);
+    Vec2Buf Q = Vec2Buf(pc.gate);
+    uint i00 = y0 * pc.prob_w + x0, i01 = y0 * pc.prob_w + x1;
+    uint i10 = y1 * pc.prob_w + x0, i11 = y1 * pc.prob_w + x1;
+    float g = mix(mix(Q[i00].v.y, Q[i01].v.y, wx), mix(Q[i10].v.y, Q[i11].v.y, wx), wy);
+    if (g > 0.0) {
+        vec4 ab = mix(mix(AB[i00].v, AB[i01].v, wx), mix(AB[i10].v, AB[i11].v, wx), wy);
+        uint off = (gid.y * pc.dst_w + gid.x) * pc.src_ch;
+        vec3 I = vec3(load_u8(S, off), load_u8(S, off + 1u), load_u8(S, off + 2u)) * pc.max_px_inv;
+        float q = clamp((dot(ab.xyz, I) + ab.w - 0.5) * REFINE_GAIN + 0.5, 0.0, 1.0);
+        a = clamp(a + (q - a) * g, 0.0, 1.0);
+    }
+#endif
     uint au = round_u8(a * 255.0);
     uint idx = gid.y * pc.dst_w + gid.x;
     if (pc.write_alpha != 0u) store_u8(OA, idx, au);
