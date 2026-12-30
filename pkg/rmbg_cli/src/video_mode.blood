@@ -111,6 +111,12 @@ priv fn process_video(
         }
     }
 
+    let smooth_cut: f32 = if (cfg.smooth) { cfg.cut_thresh } else { 0.0 }
+    let smooth_res = try { rmbg.metal.video_set_smooth(engine, smooth_cut)? }
+    if (smooth_res.is_err()) {
+        fail CliError { message: "video_set_smooth failed" }
+    }
+
     let dec_args: Vec<str> = ["-v", "error", "-i", in_path.clone()]
     if (cfg.video_frames > 0) {
         dec_args.push("-frames:v")
@@ -171,6 +177,7 @@ priv fn process_video(
     }
 
     let sched = rmbg.core.TemporalScheduler.new(cfg.keyframe_interval, cfg.motion_thresh, cfg.cut_thresh, cfg.edge_thresh)
+    sched.set_uncertain_thresh(cfg.uncertain_thresh)
     let frame_buf = Vec.filled<u8>(frame_in_bytes, 0)
     let out_rgba = if (write_out) { Vec.filled<u8>(frame_out_bytes, 0) } else { [] }
     let out_alpha = if (want_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
@@ -211,14 +218,14 @@ priv fn process_video(
         let do_full = true
         if (cfg.delta_skip) {
             if (frame_idx == 0) {
-                let _ = sched.decide(1.0, 1.0, 1.0)
+                let _ = sched.decide(1.0, 1.0, 1.0, 1.0)
                 do_full = true
             } else {
                 let ds_res = try { rmbg.metal.video_diff(engine, frame_buf, vp.w, vp.h, 3)? }
                 match ds_res {
                     .Ok(ds) => {
                         gpu_sum_ms = gpu_sum_ms + ds.gpu_ms.to_f64()
-                        match sched.decide(ds.mean_abs_diff, ds.edge_band_diff, ds.max_block_diff) {
+                        match sched.decide(ds.mean_residual, ds.edge_residual, ds.bad_fraction, ds.uncertain_fraction) {
                             rmbg.core.FrameAction.FullInference => { do_full = true }
                             rmbg.core.FrameAction.DeltaRefine => { do_full = false }
                         }
@@ -267,7 +274,7 @@ priv fn process_video(
             let apng_res = try { rmbg.core.encode_png_gray(out_alpha, vp.w, vp.h)? }
             match move apng_res {
                 .Ok(apng) => {
-                    let apath = std.path.join(raw_alpha_dir, "frame_${pad3_u64(frame_idx)}.png")
+                    let apath = std.path.join(raw_alpha_dir, "frame_${pad6_u64(frame_idx)}.png")
                     let wr = try { std.sys.Fs.write(apath, apng)? }
                     if (wr.is_err()) {
                         loop_err = .Some(CliError { message: "failed to write $apath" })

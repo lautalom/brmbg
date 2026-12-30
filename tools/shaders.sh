@@ -20,7 +20,8 @@ for kernel in \
     reset_minmax sigmoid_minmax \
     stretch_composite bg_blur_h bg_blur_v \
     feather_h feather_v apply_composite \
-    temporal_build_thumb temporal_frame_diff temporal_edge_refine; do
+    temporal_luma temporal_motion temporal_compose \
+    temporal_stats temporal_warp temporal_smooth; do
     compile "$kernel" -O -D"${kernel^^}" &
 done
 

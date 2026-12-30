@@ -382,20 +382,20 @@ test "feathering preserves constant masks and bounds" {
 test "temporal scheduler invariants" {
     let s = TemporalScheduler.new(5u64, 0.05, 0.30, 0.10)
     // Frame 0 is always FullInference
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.FullInference
     // Zero-diff consecutive frames return DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.DeltaRefine
     // Frame 5 hits max_keyframe_interval (5 - 0 >= 5)
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.FullInference
     // High max_block_diff scene cut forces FullInference
-    assert s.decide(0.01, 0.0, 0.35) == FrameAction.FullInference
+    assert s.decide(0.01, 0.0, 0.35, 0.0) == FrameAction.FullInference
     // High mean_diff scene cut forces FullInference
-    assert s.decide(0.40, 0.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.40, 0.0, 0.0, 0.0) == FrameAction.FullInference
     // Manual keyframe promotion adjusts counters without double-counting
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.0, 0.0, 0.0, 0.0) == FrameAction.DeltaRefine
     s.mark_keyframe()
     let kf_after = s.total_keyframes()
     s.mark_keyframe()
@@ -552,6 +552,18 @@ test "image_io gray roundtrip rgb decode and pixel limit" {
 
     let back_rgba = rgb_to_rgba(rgb.pixels.view_of(), 2u32, 2u32)?
     assert back_rgba.len() == 16u64 && back_rgba[3] == 255u8 && back_rgba[15] == 255u8
+}
+
+test "temporal scheduler residual thresholds" {
+    let s = TemporalScheduler.new(15u64, 0.05, 0.15, 0.04)
+    assert s.decide(1.0, 1.0, 1.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.02, 0.03, 0.04, 0.0) == FrameAction.DeltaRefine
+    assert s.decide(0.02, 0.05, 0.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.02, 0.0, 0.06, 0.0) == FrameAction.FullInference
+    assert s.decide(0.16, 0.0, 0.0, 0.0) == FrameAction.FullInference
+    assert s.decide(0.0, 0.0, 0.0, 0.3) == FrameAction.FullInference
+    s.set_uncertain_thresh(0.5)
+    assert s.decide(0.0, 0.0, 0.0, 0.3) == FrameAction.DeltaRefine
 }
 
 test "temporal scheduler record_full_frame" {

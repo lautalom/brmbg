@@ -22,6 +22,8 @@ struct Config {
     video_frames: u64
     smoke: bool
     show_help: bool
+    smooth: bool
+    uncertain_thresh: f32
 }
 
 priv fn default_config() -> Config {
@@ -36,10 +38,10 @@ priv fn default_config() -> Config {
         raw_alpha_path: ""
         raw_alpha_dir: ""
         delta_skip: false
-        motion_thresh: 0.045
-        edge_thresh: 0.065
-        cut_thresh: 0.15
-        keyframe_interval: 15
+        motion_thresh: 0.03
+        edge_thresh: 0.018
+        cut_thresh: 0.06
+        keyframe_interval: 8
         verify_weights: false
         bench: false
         bench_dir: ""
@@ -47,6 +49,8 @@ priv fn default_config() -> Config {
         video_frames: 0
         smoke: false
         show_help: false
+        smooth: false
+        uncertain_thresh: 0.25
     }
 }
 
@@ -140,6 +144,12 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
             cfg.video_frames = parse_u64_flag(args[i], "--video-frames")?
+        } else if (a == "--smooth") {
+            cfg.smooth = true
+        } else if (a == "--uncertain-thresh") {
+            i += 1
+            if (i >= args.len()) { fail CliError { message: "missing value for --uncertain-thresh" } }
+            cfg.uncertain_thresh = parse_f32_flag(args[i], "--uncertain-thresh")?
         } else {
             fail CliError { message: "unknown argument: $a" }
         }
