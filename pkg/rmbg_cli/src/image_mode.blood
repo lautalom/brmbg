@@ -1,74 +1,8 @@
 namespace rmbg.cli
 
-struct BgSpec {
-    mode: u32
-    rgb_packed: u32
-    rgba: Vec<u8>
-    w: u32
-    h: u32
-}
+// Reads, cuts out and writes the photos of an ImagePlan.
 
-priv fn hex_nibble(b: u8) -> u32 fails { CliError } {
-    if (b >= 48 && b <= 57) { return (b - 48).to_u32() }
-    if (b >= 65 && b <= 70) { return (b - 55).to_u32() }
-    if (b >= 97 && b <= 102) { return (b - 87).to_u32() }
-    fail CliError { message: "invalid hex digit in --bg color" }
-}
-
-priv fn parse_hex_rgb(s: str) -> u32 fails { CliError } {
-    if (s.len() != 7 || s.byte(0) != 35) {
-        fail CliError { message: "expected #RRGGBB hex color" }
-    }
-    let r = (hex_nibble(s.byte(1))? << 4) | hex_nibble(s.byte(2))?
-    let g = (hex_nibble(s.byte(3))? << 4) | hex_nibble(s.byte(4))?
-    let b = (hex_nibble(s.byte(5))? << 4) | hex_nibble(s.byte(6))?
-    (r << 16) | (g << 8) | b
-}
-
-priv fn parse_blur_radius(s: str) -> u32 fails { CliError } {
-    let rest = s[5..s.len()]
-    let v = try { std.num.parse_u64(rest)? } catch {
-        std.Malformed { .. } => fail CliError { message: "invalid blur radius in --bg $s" }
-        std.Overflow => fail CliError { message: "blur radius out of range in --bg $s" }
-    }
-    if (v < 1 || v > 64) {
-        fail CliError { message: "blur radius must be in 1..=64" }
-    }
-    v.to_u32()
-}
-
-priv fn load_bg(bg_arg: str) -> BgSpec needs { std.sys.Fs } fails { CliError } {
-    let low = lower_ascii(bg_arg)
-    if (low == "" || low == "transparent") {
-        return BgSpec { mode: rmbg.metal.BG_TRANSPARENT, rgb_packed: 0, rgba: [], w: 0, h: 0 }
-    }
-    if (low.starts_with("blur:")) {
-        let radius = parse_blur_radius(low)?
-        return BgSpec { mode: rmbg.metal.BG_BLUR_SOURCE, rgb_packed: radius, rgba: [], w: 0, h: 0 }
-    }
-    if (bg_arg.starts_with("#")) {
-        let rgb = parse_hex_rgb(bg_arg)?
-        return BgSpec { mode: rmbg.metal.BG_SOLID_RGB, rgb_packed: rgb, rgba: [], w: 0, h: 0 }
-    }
-    let data = try { std.sys.Fs.read(bg_arg)? } catch {
-        std.sys.IoError { .. } => fail CliError { message: "failed to read background image: $bg_arg" }
-    }
-    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
-        e => fail CliError { message: "failed to decode background image: $e" }
-    }
-    BgSpec { mode: rmbg.metal.BG_IMAGE_RGBA, rgb_packed: 0, rgba: img.pixels, w: img.w, h: img.h }
-}
-
-priv fn backdrop_of(bg: view BgSpec) -> rmbg.core.BgMode {
-    if (bg.mode == rmbg.metal.BG_SOLID_RGB) {
-        let c = bg.rgb_packed
-        return rmbg.core.BgMode.SolidRgb { r: ((c >> 16) & 255).to_u8(), g: ((c >> 8) & 255).to_u8(), b: (c & 255).to_u8() }
-    }
-    if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) {
-        return rmbg.core.BgMode.Background { rgba: bg.rgba.clone(), w: bg.w, h: bg.h }
-    }
-    rmbg.core.BgMode.Transparent
-}
+priv const MAX_DECODE_PIXELS: u64 = 100000000
 
 priv fn read_input(in_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     if (in_path == "-") {
@@ -82,21 +16,29 @@ priv fn read_input(in_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } 
     }
 }
 
-priv fn encode_image(rgba: [u8], w: u32, h: u32, format: str, quality: u32) -> Vec<u8> fails { CliError } {
-    if (format == "jpg") {
-        return try { rmbg.core.encode_jpeg_rgba(rgba, w, h, quality)? } catch {
-            rmbg.core.ImageError.PixelLimit { .. } => fail CliError { message: "${w}x${h} is too large for JPEG (65535 px per side); use PNG" }
-            e => fail CliError { message: "jpeg encode failed: $e" }
+priv fn encode_image(rgba: [u8], w: u32, h: u32, format: ImageFormat, quality: u32) -> Vec<u8> fails { CliError } {
+    let ext = format_ext(format)
+    try {
+        match format {
+            ImageFormat.Jpeg => rmbg.core.encode_jpeg_rgba(rgba, w, h, quality)?
+            ImageFormat.Webp => rmbg.core.encode_webp_rgba(rgba, w, h)?
+            ImageFormat.Png => rmbg.core.encode_png_rgba(rgba, w, h)?
         }
-    }
-    if (format == "webp") {
-        return try { rmbg.core.encode_webp_rgba(rgba, w, h)? } catch {
-            rmbg.core.ImageError.PixelLimit { .. } => fail CliError { message: "${w}x${h} is too large for WebP (16384 px per side); use PNG" }
-            e => fail CliError { message: "webp encode failed: $e" }
+    } catch {
+        rmbg.core.ImageError.PixelLimit { .. } => {
+            let limit = if (format == ImageFormat.Jpeg) { "JPEG (65535 px per side)" } else { "WebP (16384 px per side)" }
+            fail CliError { message: if (format == ImageFormat.Png) { "${w}x${h} is too large for PNG" } else { "${w}x${h} is too large for $limit; use PNG" } }
         }
+        e => fail CliError { message: "$ext encode failed: $e" }
     }
-    try { rmbg.core.encode_png_rgba(rgba, w, h)? } catch {
-        e => fail CliError { message: "png encode failed: $e" }
+}
+
+priv fn encode_matte(alpha: [u8], w: u32, h: u32, path: str) -> Vec<u8> fails { CliError } {
+    if (path_format(path) == .Some(ImageFormat.Webp)) {
+        return encode_image(rmbg.core.gray_to_rgba(alpha).view_of(), w, h, ImageFormat.Webp, 0)?
+    }
+    try { rmbg.core.encode_png_gray(alpha, w, h)? } catch {
+        e => fail CliError { message: "alpha png encode failed: $e" }
     }
 }
 
@@ -112,383 +54,67 @@ priv fn write_output(out_path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.S
     }
 }
 
-priv fn parse_region_flag(val: str) -> rmbg.core.Region fails { CliError } {
-    try { rmbg.core.parse_region(val)? } catch {
-        rmbg.core.RegionError.Malformed => fail CliError { message: "invalid --region $val: expected X,Y,W,H in pixels" }
-        rmbg.core.RegionError.Empty => fail CliError { message: "--region $val is empty: W and H must be at least 1" }
-    }
-}
-
-// Rejects --zoom and --region combinations before the engine is opened.
-priv fn check_zoom_flags(cfg: Config) needs { std.sys.Fs } fails { CliError } {
-    if (!cfg.zoom && cfg.region_arg.is_empty()) { return }
-    if (!cfg.region_arg.is_empty()) {
-        let _ = parse_region_flag(cfg.region_arg)?
-        if (cfg.zoom) {
-            fail CliError { message: "--region and --zoom cannot be combined: --region already runs the model on the rectangle" }
-        }
-    }
-    if (cfg.bench || (cfg.in_path != "-" && !is_dir(cfg.in_path) && is_video_path(cfg.in_path))) {
-        fail CliError { message: "--zoom and --region apply to images, not video or --bench" }
-    }
-}
-
-// The model's matte for one part of the image, without feathering.
-priv fn crop_matte(
-    engine: view rmbg.metal.MetalEngine,
-    img: view rmbg.core.RgbaImage,
-    crop: rmbg.core.Box,
-    opts: rmbg.metal.InferOptions,
-    mut matte: Vec<u8>,
-) -> f32 needs { rmbg.metal.MetalShim } fails { CliError } {
-    let part = try { rmbg.core.crop_rgba(img.pixels.view_of(), img.w, img.h, crop)? } catch {
-        e => fail CliError { message: "failed to crop: $e" }
-    }
-    let alone = rmbg.metal.InferOptions {
-        bg_mode: rmbg.metal.BG_TRANSPARENT
-        bg_rgb_packed: 0
-        bg_w: 0
-        bg_h: 0
-        feather_radius: 0
-        decontaminate: false
-        save_as_keyframe: false
-        want_rgba: false
-        want_alpha: true
-        refine_edges: opts.refine_edges
-    }
-    let none = Vec.filled<u8>(0, 0)
-    try {
-        rmbg.metal.infer(engine, part.pixels, part.w, part.h, 4, .None, alone, mut none, mut matte)?
-    } catch {
-        e => fail CliError { message: "metal infer failed: $e" }
-    }
-}
-
-priv fn composite_matte(
-    engine: view rmbg.metal.MetalEngine,
-    img: view rmbg.core.RgbaImage,
-    bg_opt: Option<[u8]>,
-    opts: rmbg.metal.InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut matte: Vec<u8>,
-) -> f32 needs { rmbg.metal.MetalShim } fails { CliError } {
-    try {
-        rmbg.metal.composite(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut matte)?
-    } catch {
-        e => fail CliError { message: "metal composite failed: $e" }
-    }
-}
-
-// --region: the model sees the rectangle and a little around it; only the rectangle is kept.
-priv fn infer_region(
-    engine: view rmbg.metal.MetalEngine,
-    cfg: Config,
-    in_path: str,
-    img: view rmbg.core.RgbaImage,
-    bg_opt: Option<[u8]>,
-    opts: rmbg.metal.InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut out_alpha: Vec<u8>,
-) -> f32 needs { std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    let asked = parse_region_flag(cfg.region_arg)?
-    let Some(keep) = rmbg.core.clip_region(asked, img.w, img.h) else {
-        fail CliError { message: "--region ${cfg.region_arg} is outside $in_path (${img.w}x${img.h})" }
-    }
-    if (keep.x.to_i64() != asked.x || keep.y.to_i64() != asked.y || keep.w.to_i64() != asked.w || keep.h.to_i64() != asked.h) {
-        std.sys.Stdio.eprintln("brmbg warning: --region clipped to ${keep.x},${keep.y},${keep.w},${keep.h} for $in_path")
-    }
-    let crop = rmbg.core.context_crop(keep, img.w, img.h)
-    let part = Vec.filled<u8>(crop.w.to_u64() * crop.h.to_u64(), 0)
-    let gpu_ms = crop_matte(engine, img, crop, opts, mut part)?
-    let matte = rmbg.core.region_matte(img.w, img.h, crop, keep, part.view_of())
-    gpu_ms += composite_matte(engine, img, bg_opt, opts, mut out_rgba, mut matte)?
-    // Feathering spreads the matte past the rectangle; put the bare backdrop back out there.
-    if (opts.feather_radius > 0) {
-        let bare = opts
-        bare.feather_radius = 0
-        bare.decontaminate = false
-        let backdrop = Vec.filled<u8>(out_rgba.len(), 0)
-        let empty = Vec.filled<u8>(matte.len(), 0)
-        gpu_ms += composite_matte(engine, img, bg_opt, bare, mut backdrop, mut empty)?
-        rmbg.core.copy_outside(mut out_rgba, backdrop.view_of(), img.w, 4, keep)
-        rmbg.core.copy_outside(mut matte, empty.view_of(), img.w, 1, keep)
-    }
-    if (opts.want_alpha) { out_alpha = matte }
-    gpu_ms
-}
-
-// --zoom: a second pass on the subject's surroundings when it is small in the frame. When it
-// is not, or the second pass disagrees, the result is that of a run without --zoom.
-priv fn infer_zoom(
-    engine: view rmbg.metal.MetalEngine,
-    cfg: Config,
-    img: view rmbg.core.RgbaImage,
-    bg_opt: Option<[u8]>,
-    opts: rmbg.metal.InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut out_alpha: Vec<u8>,
-) -> f32 needs { std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    // The subject is located on the unfeathered matte. Without --feather the first pass is
-    // already the finished result; with it, the matte is composited afterwards.
-    let direct = opts.feather_radius == 0
-    let first = opts
-    first.feather_radius = 0
-    first.want_rgba = direct
-    first.want_alpha = true
-    let full = Vec.filled<u8>(img.w.to_u64() * img.h.to_u64(), 0)
-    let gpu_ms = try {
-        rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, first, mut out_rgba, mut full)?
-    } catch {
-        e => fail CliError { message: "metal infer failed: $e" }
-    }
-
-    let note = "skipped, no subject"
-    let zoomed = false
-    if rmbg.core.subject_box(full.view_of(), img.w, img.h) is .Some(subject) {
-        note = "skipped, subject ${subject.w}x${subject.h} is large enough"
-        if rmbg.core.zoom_crop(subject, img.w, img.h) is .Some(crop) {
-            let part = Vec.filled<u8>(crop.w.to_u64() * crop.h.to_u64(), 0)
-            gpu_ms += crop_matte(engine, img, crop, opts, mut part)?
-            if (rmbg.core.zoom_agrees(full.view_of(), img.w, crop, part.view_of())) {
-                full = rmbg.core.blend_zoom(img.w, img.h, crop, subject, part.view_of())
-                zoomed = true
-                note = "applied"
-            } else {
-                note = "rejected, the second pass disagrees with the first"
-            }
-            note = "$note, crop ${crop.w}x${crop.h}+${crop.x}+${crop.y}"
-        }
-    }
-    if (cfg.stats) { std.sys.Stdio.eprintln("stats zoom: $note") }
-    if (zoomed || !direct) {
-        gpu_ms += composite_matte(engine, img, bg_opt, opts, mut out_rgba, mut full)?
-    }
-    if (opts.want_alpha) { out_alpha = full }
-    gpu_ms
-}
-
-priv fn process_image_file(
-    engine: view rmbg.metal.MetalEngine,
-    cfg: Config,
-    in_path: str,
-    out_path: str,
-    raw_alpha_path: str,
-    bg: view BgSpec,
-    open_ms: f64,
-) -> (u32, u32, f32, f64) needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    let td0 = std.perf.now_ns()
-    let product = has_product_flags(cfg)
-    let popts = parse_product(cfg)?
-    let data = read_input(in_path)?
-    let img = try { rmbg.core.decode_rgba(data, 100000000)? } catch {
-        e => fail CliError { message: "failed to decode $in_path: $e" }
-    }
-    let decode_ms = (std.perf.now_ns() - td0).to_f64() / 1000000.0
-    let pix = img.w.to_u64() * img.h.to_u64()
-    let out_rgba = Vec.filled<u8>(pix * 4, 0)
-    let want_alpha = !raw_alpha_path.is_empty()
-    let blur = bg.mode == rmbg.metal.BG_BLUR_SOURCE
-    // Blur is composited by the engine; with --trim the result is cropped afterwards.
-    let layered = product && !blur
-    let need_alpha = want_alpha || (product && blur)
-    let out_alpha = if (need_alpha) { Vec.filled<u8>(pix, 0) } else { [] }
-    let bg_opt: Option<[u8]> = if (bg.mode == rmbg.metal.BG_IMAGE_RGBA && !layered) { .Some(bg.rgba.view_of()) } else { .None }
-    let opts = rmbg.metal.InferOptions {
-        bg_mode: if (layered) { rmbg.metal.BG_TRANSPARENT } else { bg.mode }
-        bg_rgb_packed: bg.rgb_packed
-        bg_w: bg.w
-        bg_h: bg.h
-        feather_radius: cfg.feather
-        decontaminate: cfg.decontaminate
-        save_as_keyframe: false
-        want_rgba: true
-        want_alpha: need_alpha
-        refine_edges: cfg.refine_edges
-    }
-
-    let t0 = std.perf.now_ns()
-    let gpu_ms = if (!cfg.region_arg.is_empty()) {
-        infer_region(engine, cfg, in_path, img, bg_opt, opts, mut out_rgba, mut out_alpha)?
-    } else if (cfg.zoom) {
-        infer_zoom(engine, cfg, img, bg_opt, opts, mut out_rgba, mut out_alpha)?
-    } else {
-        try {
-            rmbg.metal.infer(engine, img.pixels, img.w, img.h, 4, bg_opt, opts, mut out_rgba, mut out_alpha)?
-        } catch {
-            e => fail CliError { message: "metal infer failed on $in_path: $e" }
-        }
-    }
-    let wall_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-
-    let out_w = img.w
-    let out_h = img.h
-    let tc0 = std.perf.now_ns()
-    if (product) {
-        let found = if (blur) {
-            rmbg.core.mask_bounds(out_alpha.view_of(), img.w, img.h)
-        } else {
-            rmbg.core.alpha_bounds(out_rgba.view_of(), img.w, img.h)
-        }
-        if (found.is_none()) {
-            std.sys.Stdio.eprintln("brmbg warning: no subject found in $in_path")
-        }
-        if (layered) {
-            let shot = try { rmbg.core.render_product(out_rgba.view_of(), img.w, img.h, backdrop_of(bg), popts)? } catch {
-                e => fail CliError { message: "failed to compose $in_path: $e" }
-            }
-            out_w = shot.w
-            out_h = shot.h
-            out_rgba = shot.pixels
-        } else if found is .Some(subject) {
-            let shot = try { rmbg.core.crop_rgba(out_rgba.view_of(), img.w, img.h, subject)? } catch {
-                e => fail CliError { message: "failed to trim $in_path: $e" }
-            }
-            out_w = shot.w
-            out_h = shot.h
-            out_rgba = shot.pixels
-        }
-    }
-
-    let compose_ms = (std.perf.now_ns() - tc0).to_f64() / 1000000.0
-    let te0 = std.perf.now_ns()
-    let encoded = encode_image(out_rgba.view_of(), out_w, out_h, output_format(cfg.format, out_path), parse_quality(cfg)?)?
-    write_output(out_path, encoded)?
-    if (want_alpha) {
-        let afmt = output_format("", raw_alpha_path)
-        let apng = if (afmt == "webp") {
-            encode_image(rmbg.core.gray_to_rgba(out_alpha.view_of()).view_of(), img.w, img.h, afmt, 0)?
-        } else {
-            try { rmbg.core.encode_png_gray(out_alpha, img.w, img.h)? } catch {
-                e => fail CliError { message: "alpha png encode failed: $e" }
-            }
-        }
-        write_output(raw_alpha_path, apng)?
-    }
-    let encode_ms = (std.perf.now_ns() - te0).to_f64() / 1000000.0
-    if (cfg.stats) {
-        let rss_mb = rmbg.metal.peak_rss_bytes().to_f64() / 1048576.0
-        if (product) { std.sys.Stdio.eprintln("stats compose=${compose_ms}ms") }
-        std.sys.Stdio.eprintln("stats open=${open_ms}ms decode=${decode_ms}ms gpu=${gpu_ms}ms infer_wall=${wall_ms}ms encode=${encode_ms}ms rss=${rss_mb}MiB")
-    }
-    (img.w, img.h, gpu_ms, wall_ms)
-}
-
-// Writes replace files, so no target may be one of the files being read.
-priv fn refuse_overwrite(inputs: [str], targets: [str]) needs { std.sys.Fs } fails { CliError } {
-    let keys: std.Set<str> = std.Set.new()
-    for p in inputs {
-        if file_key(p) is .Some(k) { let _ = keys.insert(k.clone()) }
-    }
-    for t in targets {
-        if file_key(t) is .Some(k) {
-            if (keys.contains(k)) { fail CliError { message: "refusing to overwrite an input: $t" } }
+priv fn cut_photo(photo: view rmbg.core.RgbaImage, opts: view rmbg.matting.CutoutOptions, in_path: str) -> rmbg.matting.Cutout needs { rmbg.metal.Engine } fails { CliError } {
+    try { rmbg.matting.cut_out(photo, opts)? } catch {
+        rmbg.matting.CutoutError.Engine { cause } => fail CliError { message: "metal infer failed on $in_path: $cause" }
+        rmbg.matting.CutoutError.Image { cause } => fail CliError { message: "failed to compose $in_path: $cause" }
+        rmbg.matting.CutoutError.AreaOutside => {
+            let area = if opts.focus is .Area { area: a } { "${a.x},${a.y},${a.w},${a.h}" } else { "" }
+            fail CliError { message: "--region $area is outside $in_path (${photo.w}x${photo.h})" }
         }
     }
 }
 
-// The --bg argument, when it names an image file.
-priv fn bg_inputs(cfg: Config, bg: view BgSpec) -> Vec<str> {
-    if (bg.mode == rmbg.metal.BG_IMAGE_RGBA) { [cfg.bg_arg.clone()] } else { [] }
+// Runs one photo and returns the line that reports it.
+priv fn run_job(job: view ImageJob, plan: view ImagePlan, stats_open_ms: Option<f64>) -> str needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.Engine } fails { CliError } {
+    let reading = std.perf.now_ns()
+    let data = read_input(job.in_path)?
+    let photo = try { rmbg.core.decode_rgba(data, MAX_DECODE_PIXELS)? } catch {
+        e => fail CliError { message: "failed to decode ${job.in_path}: $e" }
+    }
+    let decode_ms = (std.perf.now_ns() - reading).to_f64() / 1000000.0
+
+    let cut = cut_photo(photo, plan.options, job.in_path)?
+    if cut.clipped is .Some(b) {
+        std.sys.Stdio.eprintln("brmbg warning: --region clipped to ${b.x},${b.y},${b.w},${b.h} for ${job.in_path}")
+    }
+    if (cut.no_subject) { std.sys.Stdio.eprintln("brmbg warning: no subject found in ${job.in_path}") }
+
+    let writing = std.perf.now_ns()
+    write_output(job.out_path, encode_image(cut.image.pixels.view_of(), cut.image.w, cut.image.h, plan.format, plan.quality)?)?
+    if (!job.alpha_path.is_empty()) {
+        write_output(job.alpha_path, encode_matte(cut.alpha.view_of(), photo.w, photo.h, job.alpha_path)?)?
+    }
+    let encode_ms = (std.perf.now_ns() - writing).to_f64() / 1000000.0
+    if stats_open_ms is .Some(open_ms) {
+        if cut.zoom_note is .Some(note) { std.sys.Stdio.eprintln("stats zoom: $note") }
+        if (plan.options.product.is_some()) { std.sys.Stdio.eprintln("stats compose=${cut.compose_ms}ms") }
+        let rss_mb = rmbg.metal.Engine.peak_rss_bytes().to_f64() / 1048576.0
+        std.sys.Stdio.eprintln("stats open=${open_ms}ms decode=${decode_ms}ms gpu=${cut.gpu_ms}ms infer_wall=${cut.infer_ms}ms encode=${encode_ms}ms rss=${rss_mb}MiB")
+    }
+    "${job.name} (${photo.w}x${photo.h}) -> ${job.out_path} gpu=${cut.gpu_ms}ms wall=${cut.infer_ms}ms"
 }
 
-priv fn same_target(a: str, b: str) -> bool needs { std.sys.Fs } {
-    if (std.path.normalize(a) == std.path.normalize(b)) { return true }
-    if file_key(a) is .Some(ka) {
-        if file_key(b) is .Some(kb) { return ka == kb }
-    }
-    // Neither written yet: the same name in the same directory, however it is spelled.
-    let na = std.path.file_name_view(a)
-    let nb = std.path.file_name_view(b)
-    if na is .Some(x) {
-        if nb is .Some(y) {
-            if (x != y) { return false }
-        } else {
-            return false
-        }
-    } else {
-        return false
-    }
-    if file_key(parent_dir(a)) is .Some(da) {
-        if file_key(parent_dir(b)) is .Some(db) { return da == db }
-    }
-    false
-}
-
-priv fn run_single(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    let inputs = bg_inputs(cfg, bg)
-    if (cfg.in_path != "-") { inputs.push(cfg.in_path.clone()) }
-    let targets: Vec<str> = []
-    if (cfg.out_path != "-") { targets.push(cfg.out_path.clone()) }
-    if (!cfg.raw_alpha_path.is_empty()) {
-        targets.push(cfg.raw_alpha_path.clone())
-        if (cfg.out_path != "-" && same_target(cfg.out_path, cfg.raw_alpha_path)) {
-            fail CliError { message: "--out and --raw-alpha are the same file" }
-        }
-    }
-    refuse_overwrite(inputs.view_of(), targets.view_of())?
-    let (w, h, gms, wms) = process_image_file(engine, cfg, cfg.in_path, cfg.out_path, cfg.raw_alpha_path, bg, open_ms)?
-    let line = "${cfg.in_path} (${w}x${h}) -> ${cfg.out_path} gpu=${gms}ms wall=${wms}ms"
-    if (cfg.out_path == "-") {
-        std.sys.Stdio.eprintln(line)
-    } else {
-        write_out_line("$line\n")?
-    }
-    0
-}
-
-priv fn run_batch(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
-    let entries = try { std.sys.Fs.list(cfg.in_path)? } catch {
-        std.sys.IoError { .. } => fail CliError { message: "failed to list input dir: ${cfg.in_path}" }
-    }
-    let names: Vec<str> = []
-    for e in entries {
-        if (e.kind != std.sys.FileKind.Dir && is_image_name(e.name)) {
-            names.push(e.name.clone())
-        }
-    }
-    names.sort()
-    let masks = !cfg.raw_alpha_dir.is_empty()
-    ensure_dir(cfg.out_path)?
-    if (masks) {
-        ensure_dir(cfg.raw_alpha_dir)?
-        if (same_target(cfg.out_path, cfg.raw_alpha_dir)) {
-            fail CliError { message: "--out and --raw-alpha-dir are the same directory" }
-        }
-    }
-
-    let format = output_format(cfg.format, "")
-    let outs: Vec<str> = []
-    for nm in plan_output_names(names.view_of(), format) {
-        outs.push(std.path.join(cfg.out_path, nm))
-    }
-    let alphas: Vec<str> = []
-    if (masks) {
-        for nm in plan_output_names(names.view_of(), "png") {
-            alphas.push(std.path.join(cfg.raw_alpha_dir, nm))
-        }
-    }
-    let inputs = bg_inputs(cfg, bg)
-    for nm in names {
-        inputs.push(std.path.join(cfg.in_path, nm))
-    }
-    refuse_overwrite(inputs.view_of(), outs.view_of())?
-    refuse_overwrite(inputs.view_of(), alphas.view_of())?
-
+priv fn run_images(plan: view ImagePlan, stats_open_ms: Option<f64>) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.Engine } fails { CliError } {
+    for dir in plan.folders { ensure_dir(dir)? }
     let failed: u64 = 0
-    for i in 0u64..names.len() {
-        let nm = names[i].clone()
-        let ip = std.path.join(cfg.in_path, nm)
-        let ap = if (masks) { alphas[i].clone() } else { "" }
+    for job in plan.jobs {
         try {
-            let (w, h, gms, wms) = process_image_file(engine, cfg, ip, outs[i], ap, bg, open_ms)?
-            write_out_line("$nm (${w}x${h}) -> ${outs[i]} gpu=${gms}ms wall=${wms}ms\n")?
+            let line = run_job(job, plan, stats_open_ms)?
+            // With the image on stdout, the report goes to stderr.
+            if (job.out_path == "-") {
+                std.sys.Stdio.eprintln(line)
+            } else {
+                write_out_line("$line\n")?
+            }
         } catch {
             CliError { message } => {
+                if (!plan.batch) { fail CliError { message } }
                 std.sys.Stdio.eprintln("brmbg error: $message")
                 failed += 1
             }
         }
     }
-    write_out_line("batch: ${names.len() - failed} succeeded, $failed failed\n")?
+    if (plan.batch) { write_out_line("batch: ${plan.jobs.len() - failed} succeeded, $failed failed\n")? }
     if (failed > 0) { 1 } else { 0 }
 }

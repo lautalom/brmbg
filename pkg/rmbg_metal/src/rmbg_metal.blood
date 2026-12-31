@@ -1,13 +1,82 @@
 namespace rmbg.metal
 
-pub const BG_TRANSPARENT: u32 = 0u32
-pub const BG_SOLID_RGB: u32 = 1u32
-pub const BG_IMAGE_RGBA: u32 = 2u32
-pub const BG_BLUR_SOURCE: u32 = 3u32
+// The engine as the rest of the program sees it. Engine.Live runs it on the GPU; tests provide
+// their own layer. Buffer sizes, flag bits and error codes stay in this file.
 
-pub const EFFECT_DECONTAMINATE: u32 = 1u32
-pub const EFFECT_REFINE_EDGES: u32 = 2u32
-pub const EFFECT_SUPPLIED_MASK: u32 = 4u32
+@derive(Show)
+pub struct MetalError {
+    code: i32
+    message: str
+}
+
+// Tightly packed 8-bit pixels: 3 channels are RGB, 4 are RGBA.
+@derive(Copy)
+pub struct Frame {
+    pixels: [u8]
+    w: u32
+    h: u32
+    channels: u32
+}
+
+@derive(Copy)
+pub struct Effects {
+    feather: u32
+    decontaminate: bool
+    refine_edges: bool
+}
+
+// Which results to read back. The final alpha includes feathering.
+@derive(Copy)
+pub struct Want {
+    rgba: bool
+    alpha: bool
+}
+
+// Results of one call. Reusing an Output for frames of one size reuses its buffers.
+pub struct Output {
+    rgba: Vec<u8>
+    alpha: Vec<u8>
+    gpu_ms: f32
+}
+
+@derive(Copy)
+pub struct DiffStats {
+    mean_residual: f32
+    edge_residual: f32
+    bad_fraction: f32
+    uncertain_fraction: f32
+    gpu_ms: f32
+}
+
+pub struct EngineInfo {
+    device: str
+    weights_bytes: u64
+    arena_bytes: u64
+}
+
+pub struct SmokeResult {
+    device_name: str
+    fp16_sum: f32
+}
+
+pub service Engine {
+    // Runs the model on `frame` and composites it. `keyframe` keeps the matte for `refine`.
+    fn infer(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, keyframe: bool, mut out: Output) fails { MetalError }
+    // Composites with `matte` (one byte per pixel) instead of running the model.
+    fn composite(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, matte: [u8], mut out: Output) fails { MetalError }
+    // How far `frame` is from the last keyframe once motion is taken out.
+    fn diff(frame: view Frame) -> DiffStats fails { MetalError }
+    // Composites `frame` with the keyframe's matte moved along. Call `diff` on it first.
+    fn refine(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, mut out: Output) fails { MetalError }
+    // Starts a new video. Alpha is smoothed over time up to a residual of `smooth_cut`; 0 is off.
+    fn start_video(smooth_cut: f32) fails { MetalError }
+    fn info() -> EngineInfo fails { MetalError }
+    fn peak_rss_bytes() -> u64
+}
+
+pub fn Output.new() -> Output {
+    Output { rgba: [], alpha: [], gpu_ms: 0.0 }
+}
 
 extern service MetalShim {
     fn smoke_test(@ptr mut out_buf: [u8], out_cap: u64, @ptr mut out_sum: [f32]) -> i32 = "rmbg_metal_smoke_test"
@@ -74,59 +143,54 @@ extern service MetalShim {
     fn peak_rss_bytes() -> u64 = "rmbg_metal_peak_rss_bytes"
 }
 
-@derive(Show)
-pub struct MetalError {
-    code: i32
-    message: str
-}
+priv const BG_TRANSPARENT: u32 = 0u32
+priv const BG_SOLID_RGB: u32 = 1u32
+priv const BG_IMAGE_RGBA: u32 = 2u32
+priv const BG_BLUR_SOURCE: u32 = 3u32
 
-pub struct SmokeResult {
-    device_name: str
-    fp16_sum: f32
-}
-
-@derive(Copy)
-pub struct ModelInfo {
-    input_w: u32
-    input_h: u32
-    op_count: u32
-    tensor_count: u32
-    num_slots: u32
-    weights_bytes: u64
-    arena_bytes: u64
-}
-
-@derive(Copy)
-pub struct DiffStats {
-    mean_residual: f32
-    edge_residual: f32
-    bad_fraction: f32
-    uncertain_fraction: f32
-    gpu_ms: f32
-}
-
-@derive(Copy)
-pub struct InferOptions {
-    bg_mode: u32
-    bg_rgb_packed: u32
-    bg_w: u32
-    bg_h: u32
-    feather_radius: u32
-    decontaminate: bool
-    save_as_keyframe: bool
-    want_rgba: bool
-    want_alpha: bool
-    refine_edges: bool
-}
+priv const EFFECT_DECONTAMINATE: u32 = 1u32
+priv const EFFECT_REFINE_EDGES: u32 = 2u32
+priv const EFFECT_SUPPLIED_MASK: u32 = 4u32
 
 pub linear struct MetalEngine {
     priv handle: u64
 }
 
-pub fn effect_flags(options: InferOptions) -> u32 {
-    let decon: u32 = if (options.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
-    let refine: u32 = if (options.refine_edges) { EFFECT_REFINE_EDGES } else { 0 }
+// A Background as the C interface takes it. For blur, `packed` is the radius.
+@derive(Copy)
+priv struct Backdrop {
+    mode: u32
+    packed: u32
+    rgba: Option<[u8]>
+    w: u32
+    h: u32
+}
+
+priv fn backdrop_of(bg: view rmbg.core.Background) -> Backdrop {
+    match bg {
+        rmbg.core.Background.Transparent => Backdrop { mode: BG_TRANSPARENT, packed: 0, rgba: .None, w: 0, h: 0 }
+        rmbg.core.Background.Solid { r, g, b } => Backdrop {
+            mode: BG_SOLID_RGB, packed: (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), rgba: .None, w: 0, h: 0,
+        }
+        rmbg.core.Background.Image { rgba, w, h } => Backdrop { mode: BG_IMAGE_RGBA, packed: 0, rgba: .Some(rgba.view_of()), w, h }
+        rmbg.core.Background.Blur { radius } => Backdrop { mode: BG_BLUR_SOURCE, packed: radius, rgba: .None, w: 0, h: 0 }
+    }
+}
+
+priv fn effect_flags(fx: Effects) -> u32 {
+    let decon: u32 = if (fx.decontaminate) { EFFECT_DECONTAMINATE } else { 0 }
+    let refine: u32 = if (fx.refine_edges) { EFFECT_REFINE_EDGES } else { 0 }
     decon | refine
+}
+
+priv fn fit(mut buf: Vec<u8>, len: u64) {
+    if (buf.len() != len) { buf = Vec.filled<u8>(len, 0) }
+}
+
+priv fn fit_output(mut out: Output, frame: view Frame, want: Want) {
+    let count = frame.w.to_u64() * frame.h.to_u64()
+    fit(mut out.rgba, if (want.rgba) { count * 4 } else { 0 })
+    fit(mut out.alpha, if (want.alpha) { count } else { 0 })
 }
 
 priv fn cstr_to_str(buf: [u8]) -> str {
@@ -143,6 +207,106 @@ priv fn cstr_to_str(buf: [u8]) -> str {
     let slice = buf[0..i]
     try { std.text.from_utf8_slice(slice)? } catch {
         std.Malformed { .. } => "invalid utf8"
+    }
+}
+
+// Turns a nonzero return code into the message the engine kept for it.
+priv fn check(handle: u64, rc: i32, call: str) needs { MetalShim } fails { MetalError } {
+    if (rc == 0) { return }
+    let buf = Vec.filled<u8>(512, 0)
+    let cap = buf.len()
+    let _ = MetalShim.last_error(handle, mut buf, cap)
+    let message = cstr_to_str(buf)
+    fail MetalError { code: rc, message: if (message.is_empty()) { "$call failed" } else { message } }
+}
+
+priv fn run_infer(
+    handle: u64,
+    frame: view Frame,
+    bg: view rmbg.core.Background,
+    fx: Effects,
+    extra_flags: u32,
+    keyframe: bool,
+    mut out: Output,
+) needs { MetalShim } fails { MetalError } {
+    let b = backdrop_of(bg)
+    let gpu_ms = Vec.filled<f32>(1, 0.0)
+    let rgba_cap = out.rgba.len()
+    let alpha_cap = out.alpha.len()
+    let rc = MetalShim.infer(
+        handle, frame.pixels, frame.w, frame.h, frame.channels,
+        b.mode, b.packed, b.rgba, b.w, b.h,
+        fx.feather, effect_flags(fx) | extra_flags, if (keyframe) { 1 } else { 0 },
+        mut out.rgba, rgba_cap, mut out.alpha, alpha_cap, mut gpu_ms,
+    )
+    check(handle, rc, "infer")?
+    out.gpu_ms = gpu_ms[0]
+}
+
+pub layer Engine.Live(engine: view MetalEngine): Engine needs { MetalShim } {
+    fn infer(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, keyframe: bool, mut out: Output) fails { MetalError } {
+        fit_output(mut out, frame, want)
+        run_infer(engine.handle, frame, bg, fx, 0, keyframe, mut out)?
+    }
+
+    fn composite(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, matte: [u8], mut out: Output) fails { MetalError } {
+        fit_output(mut out, frame, Want { rgba: want.rgba, alpha: true })
+        if (matte.len() != out.alpha.len()) {
+            fail MetalError { code: -1, message: "the matte has ${matte.len()} pixels, the frame ${out.alpha.len()}" }
+        }
+        // The C call reads the matte from the buffer it writes the final alpha to.
+        std.Vec.copy_from_slice(mut out.alpha, 0, matte, 0, matte.len())
+        run_infer(engine.handle, frame, bg, fx, EFFECT_SUPPLIED_MASK, false, mut out)?
+        if (!want.alpha) { out.alpha = [] }
+    }
+
+    fn diff(frame: view Frame) -> DiffStats fails { MetalError } {
+        let stats = Vec.filled<f32>(4, 0.0)
+        let gpu_ms = Vec.filled<f32>(1, 0.0)
+        let rc = MetalShim.video_diff(engine.handle, frame.pixels, frame.w, frame.h, frame.channels, mut stats, mut gpu_ms)
+        check(engine.handle, rc, "video diff")?
+        DiffStats {
+            mean_residual: stats[0]
+            edge_residual: stats[1]
+            bad_fraction: stats[2]
+            uncertain_fraction: stats[3]
+            gpu_ms: gpu_ms[0]
+        }
+    }
+
+    fn refine(frame: view Frame, bg: view rmbg.core.Background, fx: Effects, want: Want, mut out: Output) fails { MetalError } {
+        fit_output(mut out, frame, want)
+        let b = backdrop_of(bg)
+        let gpu_ms = Vec.filled<f32>(1, 0.0)
+        let rgba_cap = out.rgba.len()
+        let alpha_cap = out.alpha.len()
+        let rc = MetalShim.video_delta_refine(
+            engine.handle, frame.pixels, frame.w, frame.h, frame.channels,
+            b.mode, b.packed, b.rgba, b.w, b.h, fx.feather, effect_flags(fx),
+            mut out.rgba, rgba_cap, mut out.alpha, alpha_cap, mut gpu_ms,
+        )
+        check(engine.handle, rc, "video refine")?
+        out.gpu_ms = gpu_ms[0]
+    }
+
+    fn start_video(smooth_cut: f32) fails { MetalError } {
+        let rc = MetalShim.video_set_smooth(engine.handle, smooth_cut)
+        check(engine.handle, rc, "video start")?
+    }
+
+    fn info() -> EngineInfo fails { MetalError } {
+        let name = Vec.filled<u8>(256, 0)
+        let cap = name.len()
+        let _ = MetalShim.device_name(engine.handle, mut name, cap)
+        let meta = Vec.filled<u32>(5, 0)
+        let bytes = Vec.filled<u64>(2, 0)
+        let rc = MetalShim.info(engine.handle, mut meta, mut bytes)
+        check(engine.handle, rc, "info")?
+        EngineInfo { device: cstr_to_str(name), weights_bytes: bytes[0], arena_bytes: bytes[1] }
+    }
+
+    fn peak_rss_bytes() -> u64 {
+        MetalShim.peak_rss_bytes()
     }
 }
 
@@ -178,152 +342,4 @@ pub fn close(move engine: MetalEngine) needs { MetalShim } {
     if (handle != 0) {
         MetalShim.close(handle)
     }
-}
-
-pub fn device_name(engine: view MetalEngine) -> str needs { MetalShim } {
-    let buf = Vec.filled<u8>(256, 0)
-    let cap = buf.len()
-    let _ = MetalShim.device_name(engine.handle, mut buf, cap)
-    cstr_to_str(buf)
-}
-
-pub fn info(engine: view MetalEngine) -> ModelInfo needs { MetalShim } fails { MetalError } {
-    let meta = Vec.filled<u32>(5, 0)
-    let bytes = Vec.filled<u64>(2, 0)
-    let rc = MetalShim.info(engine.handle, mut meta, mut bytes)
-    if (rc != 0) {
-        fail MetalError { code: rc, message: "failed to read model info" }
-    }
-    ModelInfo {
-        input_w: meta[0]
-        input_h: meta[1]
-        op_count: meta[2]
-        tensor_count: meta[3]
-        num_slots: meta[4]
-        weights_bytes: bytes[0]
-        arena_bytes: bytes[1]
-    }
-}
-
-priv fn engine_last_error(handle: u64) -> str needs { MetalShim } {
-    let buf = Vec.filled<u8>(512, 0)
-    let cap = buf.len()
-    let _ = MetalShim.last_error(handle, mut buf, cap)
-    cstr_to_str(buf)
-}
-
-pub fn infer(
-    engine: view MetalEngine,
-    src_pixels: [u8],
-    src_w: u32,
-    src_h: u32,
-    src_ch: u32,
-    bg_rgba: Option<[u8]>,
-    options: InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut out_alpha: Vec<u8>,
-) -> f32 needs { MetalShim } fails { MetalError } {
-    let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let kf_flag: u32 = if (options.save_as_keyframe) { 1 } else { 0 }
-    let eff_flags = effect_flags(options)
-    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
-    let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
-    let rc = MetalShim.infer(
-        engine.handle, src_pixels, src_w, src_h, src_ch,
-        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
-        options.feather_radius, eff_flags, kf_flag, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
-    )
-    if (rc != 0) {
-        let msg = engine_last_error(engine.handle)
-        fail MetalError { code: rc, message: if (msg.is_empty()) { "metal infer failed" } else { msg } }
-    }
-    gpu_ms[0]
-}
-
-// Composites with a caller's matte instead of running the model. `mask` is read as the matte
-// and overwritten with the final one (feathered).
-pub fn composite(
-    engine: view MetalEngine,
-    src_pixels: [u8],
-    src_w: u32,
-    src_h: u32,
-    src_ch: u32,
-    bg_rgba: Option<[u8]>,
-    options: InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut mask: Vec<u8>,
-) -> f32 needs { MetalShim } fails { MetalError } {
-    let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let flags = effect_flags(options) | EFFECT_SUPPLIED_MASK
-    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
-    let a_cap = mask.len()
-    let rc = MetalShim.infer(
-        engine.handle, src_pixels, src_w, src_h, src_ch,
-        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
-        options.feather_radius, flags, 0u32, mut out_rgba, r_cap, mut mask, a_cap, mut gpu_ms,
-    )
-    if (rc != 0) {
-        let msg = engine_last_error(engine.handle)
-        fail MetalError { code: rc, message: if (msg.is_empty()) { "metal composite failed" } else { msg } }
-    }
-    gpu_ms[0]
-}
-
-pub fn video_set_smooth(engine: view MetalEngine, cut_thresh: f32) needs { MetalShim } fails { MetalError } {
-    let rc = MetalShim.video_set_smooth(engine.handle, cut_thresh)
-    if (rc != 0) {
-        fail MetalError { code: rc, message: "metal video_set_smooth failed" }
-    }
-}
-
-pub fn video_diff(
-    engine: view MetalEngine,
-    src_pixels: [u8],
-    src_w: u32,
-    src_h: u32,
-    src_ch: u32,
-) -> DiffStats needs { MetalShim } fails { MetalError } {
-    let stats = Vec.filled<f32>(4, 0.0)
-    let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let rc = MetalShim.video_diff(engine.handle, src_pixels, src_w, src_h, src_ch, mut stats, mut gpu_ms)
-    if (rc != 0) {
-        fail MetalError { code: rc, message: "metal video_diff failed" }
-    }
-    DiffStats {
-        mean_residual: stats[0]
-        edge_residual: stats[1]
-        bad_fraction: stats[2]
-        uncertain_fraction: stats[3]
-        gpu_ms: gpu_ms[0]
-    }
-}
-
-pub fn video_delta_refine(
-    engine: view MetalEngine,
-    src_pixels: [u8],
-    src_w: u32,
-    src_h: u32,
-    src_ch: u32,
-    bg_rgba: Option<[u8]>,
-    options: InferOptions,
-    mut out_rgba: Vec<u8>,
-    mut out_alpha: Vec<u8>,
-) -> f32 needs { MetalShim } fails { MetalError } {
-    let gpu_ms = Vec.filled<f32>(1, 0.0)
-    let eff_flags = effect_flags(options)
-    let r_cap: u64 = if (options.want_rgba) { out_rgba.len() } else { 0 }
-    let a_cap: u64 = if (options.want_alpha) { out_alpha.len() } else { 0 }
-    let rc = MetalShim.video_delta_refine(
-        engine.handle, src_pixels, src_w, src_h, src_ch,
-        options.bg_mode, options.bg_rgb_packed, bg_rgba, options.bg_w, options.bg_h,
-        options.feather_radius, eff_flags, mut out_rgba, r_cap, mut out_alpha, a_cap, mut gpu_ms,
-    )
-    if (rc != 0) {
-        fail MetalError { code: rc, message: "metal delta_refine failed" }
-    }
-    gpu_ms[0]
-}
-
-pub fn peak_rss_bytes() -> u64 needs { MetalShim } {
-    MetalShim.peak_rss_bytes()
 }

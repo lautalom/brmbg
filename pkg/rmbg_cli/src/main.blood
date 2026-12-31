@@ -1,77 +1,53 @@
 namespace rmbg.cli
 
-priv fn run_with_engine(engine: view rmbg.metal.MetalEngine, cfg: Config, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
-    let bg = load_bg(cfg.bg_arg)?
-
-    if (cfg.bench) {
-        return run_bench(engine, cfg, bg, open_ms)?
-    }
-
-    if (cfg.in_path != "-" && is_dir(cfg.in_path)) {
-        return run_batch(engine, cfg, bg, open_ms)?
-    }
-
-    if (is_video_path(cfg.in_path)) {
-        let vr = process_video(engine, cfg, cfg.in_path, cfg.out_path, cfg.raw_alpha_dir, bg)?
-        if (cfg.stats) {
-            let rss_mb = rmbg.metal.peak_rss_bytes().to_f64() / 1048576.0
-            std.sys.Stdio.eprintln("stats open=${open_ms}ms frames=${vr.frames} gpu_total=${vr.gpu_ms}ms wall_total=${vr.total_ms}ms rss=${rss_mb}MiB")
-        }
-        write_out_line("video frames=${vr.frames} fps=${vr.fps} keyframes=${vr.keyframes} skipped=${vr.skipped} -> ${cfg.out_path}\n")?
-        return 0
-    }
-
-    run_single(engine, cfg, bg, open_ms)?
+priv fn print_help() needs { std.sys.Stdio } fails { CliError } {
+    let msg = "Usage:\n  brmbg [--model weights.rmbg] --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--refine-edges] [--raw-alpha mask.png] [--zoom | --region X,Y,W,H] [--stats]\n  brmbg [--model weights.rmbg] --in photos_dir --out out_dir [--format png|webp|jpg] [--raw-alpha-dir dir]\n  brmbg [--model weights.rmbg] --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.03] [--edge-thresh 0.018] [--cut-thresh 0.06] [--uncertain-thresh 0.25] [--keyframe-interval 8] [--smooth] [--raw-alpha-dir dir] [--codec auto|prores|vp9|qtrle|h264] [--video-frames N] [--refine-edges]\n  brmbg [--model weights.rmbg] --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\nImages and batches:\n  --out x.webp or --format webp     lossless WebP instead of PNG\n  --out x.jpg or --format jpg       JPEG; needs --bg, which fills the transparency\n  --quality 1..100                  JPEG quality (default 92)\n  --trim                            crop to the subject\n  --pad N|N%                        add a margin\n  --canvas WxH                      fit the subject, centered, into an exact size (may upscale)\n  --shadow [--shadow-opacity 0.35]  soft drop shadow\n  --in - / --out -                  read from stdin / write the image to stdout (one image)\n  --zoom                            run the model again on a small subject for a finer matte\n  --region X,Y,W,H                  keep only the subject found in this rectangle of the upright image\nImages, batches and video:\n  --decontaminate                   remove the old background color from soft edges\nWithout --model: $$BRMBG_MODEL, then isnet-general-use.fp16.rmbg next to the program, then in $$XDG_DATA_HOME/brmbg (~/.local/share/brmbg)\n"
+    write_out_line(msg)?
 }
 
-priv fn run_cli(cfg: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
-    if (cfg.show_help) {
-        let msg = "Usage:\n  brmbg [--model weights.rmbg] --in photo.jpg --out cut.png [--bg transparent|#RRGGBB|blur:<r>|bg.png] [--feather N] [--decontaminate] [--refine-edges] [--raw-alpha mask.png] [--zoom | --region X,Y,W,H] [--stats]\n  brmbg [--model weights.rmbg] --in photos_dir --out out_dir [--format png|webp|jpg] [--raw-alpha-dir dir]\n  brmbg [--model weights.rmbg] --in clip.mp4 --out out.mov [--delta-skip] [--motion-thresh 0.03] [--edge-thresh 0.018] [--cut-thresh 0.06] [--uncertain-thresh 0.25] [--keyframe-interval 8] [--smooth] [--raw-alpha-dir dir] [--codec auto|prores|vp9|qtrle|h264] [--video-frames N] [--refine-edges]\n  brmbg [--model weights.rmbg] --bench --bench-dir bench/assets --bench-video clip.mp4 [--delta-skip] [--video-frames N]\n  brmbg --smoke\nImages and batches:\n  --out x.webp or --format webp     lossless WebP instead of PNG\n  --out x.jpg or --format jpg       JPEG; needs --bg, which fills the transparency\n  --quality 1..100                  JPEG quality (default 92)\n  --trim                            crop to the subject\n  --pad N|N%                        add a margin\n  --canvas WxH                      fit the subject, centered, into an exact size (may upscale)\n  --shadow [--shadow-opacity 0.35]  soft drop shadow\n  --in - / --out -                  read from stdin / write the image to stdout (one image)\n  --zoom                            run the model again on a small subject for a finer matte\n  --region X,Y,W,H                  keep only the subject found in this rectangle of the upright image\nImages, batches and video:\n  --decontaminate                   remove the old background color from soft edges\nWithout --model: $$BRMBG_MODEL, then isnet-general-use.fp16.rmbg next to the program, then in $$XDG_DATA_HOME/brmbg (~/.local/share/brmbg)\n"
-        write_out_line(msg)?
-        return 0
+priv fn run_smoke() needs { std.sys.Stdio, rmbg.metal.MetalShim } fails { CliError } {
+    let res = try { rmbg.metal.run_smoke_test()? } catch {
+        e => fail CliError { message: "smoke failed: $e" }
     }
-    if (cfg.smoke) {
-        let res = try { rmbg.metal.run_smoke_test()? } catch {
-            e => fail CliError { message: "smoke failed: $e" }
-        }
-        write_out_line("core=${rmbg.core.version()} device=${res.device_name} fp16_sum=${res.fp16_sum}\n")?
-        return 0
-    }
-    if (!cfg.bench && (cfg.in_path.is_empty() || cfg.out_path.is_empty())) {
-        fail CliError { message: "missing required --in and --out" }
-    }
-    check_output_flags(cfg)?
-    check_zoom_flags(cfg)?
-    check_video_request(cfg)?
-    let model_path = resolve_model(cfg.model_path)?
-    if (cfg.verify_weights) {
-        let raw = try { std.sys.Fs.read(model_path)? } catch {
-            std.sys.IoError { .. } => fail CliError { message: "failed to read weights for verification" }
-        }
-        let _ = try { rmbg.core.parse_manifest(raw, true)? } catch {
-            e => fail CliError { message: "weight manifest verification failed: $e" }
-        }
-    }
+    write_out_line("core=${rmbg.core.version()} device=${res.device_name} fp16_sum=${res.fp16_sum}\n")?
+}
 
-    let t_open = std.perf.now_ns()
-    let engine = try { rmbg.metal.open(model_path)? } catch {
+priv fn open_engine(model_path: str) -> rmbg.metal.MetalEngine needs { rmbg.metal.MetalShim } fails { CliError } {
+    try { rmbg.metal.open(model_path)? } catch {
         e => fail CliError { message: "failed to open Metal engine: $e" }
     }
-    let open_ms = (std.perf.now_ns() - t_open).to_f64() / 1000000.0
-    let res = try { run_with_engine(engine, cfg, open_ms)? }
-    rmbg.metal.close(move engine)
-    match res {
-        .Ok(code) => code
-        .Err(e) => fail e
+}
+
+priv fn run_action(plan: view Plan, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.Engine } fails { CliError } {
+    let stats_open_ms: Option<f64> = if (plan.stats) { .Some(open_ms) } else { .None }
+    match plan.action {
+        Action.Bench { bench } => run_bench(bench, open_ms)?
+        Action.Images { images } => run_images(images, stats_open_ms)?
+        Action.Video { video } => run_video(video, stats_open_ms)?
+        Action.Help | Action.Smoke => 0
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, rmbg.metal.MetalShim } {
         try {
-            let args = std.os.args()
-            let cfg = parse_args(args)?
-            run_cli(cfg)?
+            let plan = plan_run(std.os.args())?
+            if (plan.action is .Help) {
+                print_help()?
+                return 0
+            }
+            if (plan.action is .Smoke) {
+                run_smoke()?
+                return 0
+            }
+            let model_path = resolve_model(plan.model_path)?
+            if (plan.verify_weights) { verify_model(model_path)? }
+            let t_open = std.perf.now_ns()
+            let engine = open_engine(model_path)?
+            let open_ms = (std.perf.now_ns() - t_open).to_f64() / 1000000.0
+            let res = try { provide { rmbg.metal.Engine.Live(engine) } { run_action(plan, open_ms)? } }
+            rmbg.metal.close(move engine)
+            res?
         } catch {
             CliError { message } => {
                 std.sys.Stdio.eprintln("brmbg error: $message")

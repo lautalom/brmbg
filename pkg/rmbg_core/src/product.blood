@@ -208,12 +208,12 @@ pub fn cover_box(bw: u32, bh: u32, w: u32, h: u32) -> Box {
     }
 }
 
-priv fn fill_backdrop(bg: view BgMode, w: u32, h: u32, cover: bool) -> Vec<u8> fails { ImageError } {
+priv fn fill_backdrop(bg: view Background, w: u32, h: u32, cover: bool) -> Vec<u8> fails { ImageError } {
     let count = w.to_u64() * h.to_u64()
     let out = std.Vec.zeroed_u8(count * 4u64)
     match bg {
-        BgMode.Transparent => {}
-        BgMode.SolidRgb { r, g, b } => {
+        Background.Transparent => {}
+        Background.Solid { r, g, b } => {
             for i in 0u64..count {
                 let d = i * 4u64
                 out[d] = r
@@ -222,7 +222,9 @@ priv fn fill_backdrop(bg: view BgMode, w: u32, h: u32, cover: bool) -> Vec<u8> f
                 out[d + 3u64] = 255u8
             }
         }
-        BgMode.Background { rgba, w: bw, h: bh } => {
+        // Needs the source photo behind the subject, which a cutout no longer has.
+        Background.Blur { .. } => fail ImageError.Unsupported
+        Background.Image { rgba, w: bw, h: bh } => {
             let full = Box { x: 0u32, y: 0u32, w: bw, h: bh }
             let from = if cover { cover_box(bw, bh, w, h) } else { full }
             let part = crop_rgba(rgba.view_of(), bw, bh, from)?
@@ -280,7 +282,7 @@ priv fn over_pixel(mut canvas: Vec<u8>, d: u64, r: u8, g: u8, b: u8, a: u8) {
 }
 
 // `rgba` is a straight-alpha cutout. Layers are backdrop, then shadow, then subject.
-pub fn render_product(rgba: [u8], w: u32, h: u32, bg: view BgMode, opts: ProductOptions) -> RgbaImage fails { ImageError } {
+pub fn render_product(rgba: [u8], w: u32, h: u32, bg: view Background, opts: ProductOptions) -> RgbaImage fails { ImageError } {
     if w == 0u32 || h == 0u32 || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
         fail ImageError.InvalidDimensions
     }

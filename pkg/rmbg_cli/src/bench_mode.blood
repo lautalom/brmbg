@@ -31,77 +31,58 @@ struct CliPhotoRow {
     wall_ms: f64
 }
 
-priv fn run_bench(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgSpec, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.MetalShim } fails { CliError } {
-    let dev = rmbg.metal.device_name(engine)
-    let mi = try { rmbg.metal.info(engine)? } catch {
+priv fn read_photo(path: str) -> rmbg.core.RgbaImage needs { std.sys.Fs } fails { CliError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "read $path failed" }
+    }
+    try { rmbg.core.decode_rgba(data, MAX_DECODE_PIXELS)? } catch {
+        e => fail CliError { message: "decode $path: $e" }
+    }
+}
+
+// GPU and wall milliseconds of one cutout on a transparent background.
+priv fn time_photo(path: str, photo: view rmbg.core.RgbaImage, refine_edges: bool, read_back: bool) -> (f64, f64) needs { rmbg.metal.Engine } fails { CliError } {
+    let frame = rmbg.metal.Frame { pixels: photo.pixels.view_of(), w: photo.w, h: photo.h, channels: 4 }
+    let fx = rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges }
+    let out = rmbg.metal.Output.new()
+    let started = std.perf.now_ns()
+    try { rmbg.metal.Engine.infer(frame, rmbg.core.Background.Transparent, fx, rmbg.metal.Want { rgba: read_back, alpha: false }, false, mut out)? } catch {
+        e => fail CliError { message: "infer $path: $e" }
+    }
+    (out.gpu_ms.to_f64(), (std.perf.now_ns() - started).to_f64() / 1000000.0)
+}
+
+priv fn run_bench(plan: view BenchPlan, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.Engine } fails { CliError } {
+    let info = try { rmbg.metal.Engine.info()? } catch {
         e => fail CliError { message: "failed to read model info: $e" }
     }
-    let photo_names: Vec<str> = []
-    if (!cfg.bench_dir.is_empty()) {
-        let entries = try { std.sys.Fs.list(cfg.bench_dir)? } catch {
+    let names: Vec<str> = []
+    if (!plan.photo_dir.is_empty()) {
+        let entries = try { std.sys.Fs.list(plan.photo_dir)? } catch {
             std.sys.IoError { .. } => fail CliError { message: "failed to list --bench-dir" }
         }
         for e in entries {
-            if (is_image_name(e.name)) {
-                photo_names.push(e.name.clone())
-            }
+            if (is_image_name(e.name)) { names.push(e.name.clone()) }
         }
-        photo_names.sort()
+        names.sort()
     }
     let cold_start_ms = open_ms
-    if (photo_names.len() > 0) {
-        let wp = std.path.join(cfg.bench_dir, photo_names[0])
-        let wdata = try { std.sys.Fs.read(wp)? } catch {
-            std.sys.IoError { .. } => fail CliError { message: "read warmup failed" }
-        }
-        let wimg = try { rmbg.core.decode_rgba(wdata, 100000000)? } catch {
-            e => fail CliError { message: "decode warmup: $e" }
-        }
-        let empty_r: Vec<u8> = []
-        let empty_a: Vec<u8> = []
-        let wopts = rmbg.metal.InferOptions {
-            bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0,
-            feather_radius: 0, decontaminate: false, save_as_keyframe: false, refine_edges: cfg.refine_edges,
-            want_rgba: false, want_alpha: false,
-        }
-        let tw = std.perf.now_ns()
-        let _ = try {
-            rmbg.metal.infer(engine, wimg.pixels, wimg.w, wimg.h, 4, .None, wopts, mut empty_r, mut empty_a)?
-        } catch {
-            e => fail CliError { message: "warmup infer: $e" }
-        }
-        cold_start_ms = open_ms + (std.perf.now_ns() - tw).to_f64() / 1000000.0
+    if (names.len() > 0) {
+        let path = std.path.join(plan.photo_dir, names[0])
+        let (_, wall_ms) = time_photo(path, read_photo(path)?, plan.refine_edges, false)?
+        cold_start_ms += wall_ms
     }
 
     let times_ms: Vec<f64> = []
     let sum_ms: f64 = 0.0
-    for nm in photo_names {
-        let p = std.path.join(cfg.bench_dir, nm)
-        let pdata = try { std.sys.Fs.read(p)? } catch {
-            std.sys.IoError { .. } => fail CliError { message: "read $p failed" }
-        }
-        let pimg = try { rmbg.core.decode_rgba(pdata, 100000000)? } catch {
-            e => fail CliError { message: "decode $p: $e" }
-        }
-        let pix = pimg.w.to_u64() * pimg.h.to_u64()
-        let out_r = Vec.filled<u8>(pix * 4, 0)
-        let out_a: Vec<u8> = []
-        let popts = rmbg.metal.InferOptions {
-            bg_mode: 0, bg_rgb_packed: 0, bg_w: 0, bg_h: 0,
-            feather_radius: 0, decontaminate: false, save_as_keyframe: false, refine_edges: cfg.refine_edges,
-            want_rgba: true, want_alpha: false,
-        }
-        let ts = std.perf.now_ns()
-        let gms = try {
-            rmbg.metal.infer(engine, pimg.pixels, pimg.w, pimg.h, 4, .None, popts, mut out_r, mut out_a)?
-        } catch {
-            e => fail CliError { message: "infer $p: $e" }
-        }
-        let wms = (std.perf.now_ns() - ts).to_f64() / 1000000.0
-        times_ms.push(wms)
-        sum_ms = sum_ms + wms
-        let pr = CliPhotoRow { kind: "photo", name: nm.clone(), w: pimg.w, h: pimg.h, gpu_ms: gms.to_f64(), wall_ms: wms }
-        write_out_line("${std.json.encode(pr)}\n")?
+    for name in names {
+        let path = std.path.join(plan.photo_dir, name)
+        let photo = read_photo(path)?
+        let (gpu_ms, wall_ms) = time_photo(path, photo, plan.refine_edges, true)?
+        times_ms.push(wall_ms)
+        sum_ms += wall_ms
+        let row = CliPhotoRow { kind: "photo", name: name.clone(), w: photo.w, h: photo.h, gpu_ms, wall_ms }
+        write_out_line("${std.json.encode(row)}\n")?
     }
     let median_ms: f64 = 0.0
     let mean_ms: f64 = 0.0
@@ -111,31 +92,31 @@ priv fn run_bench(engine: view rmbg.metal.MetalEngine, cfg: Config, bg: view BgS
         median_ms = times_ms[times_ms.len() / 2]
     }
 
-    let vr = VideoResult { frames: 0, total_ms: 0.0, fps: 0.0, keyframes: 0, skipped: 0, gpu_ms: 0.0 }
-    if (!cfg.bench_video.is_empty()) {
-        vr = process_video(engine, cfg, cfg.bench_video, "", "", bg)?
+    let clip = if (plan.video.is_empty()) {
+        ClipResult { stats: rmbg.matting.VideoStats { frames: 0, keyframes: 0, skipped: 0, gpu_ms: 0.0 }, total_ms: 0.0, fps: 0.0 }
+    } else {
+        time_clip(plan.video, plan.options, plan.max_frames)?
     }
-    let rss_b = rmbg.metal.peak_rss_bytes()
-    let skip_r = if (vr.frames > 0) { vr.skipped.to_f64() / vr.frames.to_f64() } else { 0.0 }
-    let mode_s = if (cfg.delta_skip) { "delta-skip" } else { "full" }
+    let st = clip.stats
+    let rss_bytes = rmbg.metal.Engine.peak_rss_bytes()
     let summary = CliBenchRow {
         tool: "brmbg"
         model: "isnet-general-use-fp16"
-        mode: mode_s
-        device: dev
-        weights_bytes: mi.weights_bytes
-        arena_bytes: mi.arena_bytes
+        mode: if (plan.options.reuse.is_some()) { "delta-skip" } else { "full" }
+        device: info.device
+        weights_bytes: info.weights_bytes
+        arena_bytes: info.arena_bytes
         cold_start_ms: cold_start_ms
         single_image_median_ms: median_ms
         single_image_mean_ms: mean_ms
-        video_frames: vr.frames
-        video_total_s: vr.total_ms / 1000.0
-        video_fps: vr.fps
-        keyframes: vr.keyframes
-        skipped: vr.skipped
-        skip_ratio: skip_r
-        peak_rss_bytes: rss_b
-        peak_rss_mb: rss_b.to_f64() / 1048576.0
+        video_frames: st.frames
+        video_total_s: clip.total_ms / 1000.0
+        video_fps: clip.fps
+        keyframes: st.keyframes
+        skipped: st.skipped
+        skip_ratio: if (st.frames > 0) { st.skipped.to_f64() / st.frames.to_f64() } else { 0.0 }
+        peak_rss_bytes: rss_bytes
+        peak_rss_mb: rss_bytes.to_f64() / 1048576.0
     }
     write_out_line("${std.json.encode(summary)}\n")?
     0

@@ -1,20 +1,46 @@
 namespace rmbg.cli
 
-struct Config {
+// The command line as typed values. Checks that involve more than one flag, or the disk, are in
+// plan.blood.
+
+@derive(Copy, Eq, Show)
+enum ImageFormat {
+    Png
+    Webp
+    Jpeg
+}
+
+enum BgArg {
+    Transparent
+    Solid { r: u8, g: u8, b: u8 }
+    Blur { radius: u32 }
+    File { path: str }
+}
+
+@derive(Copy)
+struct Pad {
+    amount: u32
+    percent: bool
+}
+
+@derive(Copy)
+struct Canvas {
+    w: u32
+    h: u32
+}
+
+struct Flags {
     model_path: str
     in_path: str
     out_path: str
-    bg_arg: str
-    feather: u32
-    decontaminate: bool
+    bg: BgArg
+    fx: rmbg.metal.Effects
     stats: bool
     raw_alpha_path: str
     raw_alpha_dir: str
     delta_skip: bool
-    motion_thresh: f32
-    edge_thresh: f32
-    cut_thresh: f32
-    keyframe_interval: u64
+    limits: rmbg.matting.ReuseLimits
+    smooth: bool
     verify_weights: bool
     bench: bool
     bench_dir: str
@@ -22,37 +48,30 @@ struct Config {
     video_frames: u64
     smoke: bool
     show_help: bool
-    format: str
+    format: Option<ImageFormat>
+    quality: Option<u32>
     trim: bool
-    pad: str
-    canvas: str
-    shadow: bool
-    shadow_opacity: str
+    pad: Option<Pad>
+    canvas: Option<Canvas>
+    shadow_opacity: Option<f32>
     codec: str
-    refine_edges: bool
-    smooth: bool
-    uncertain_thresh: f32
-    quality: str
     zoom: bool
-    region_arg: str
+    area: Option<rmbg.matting.Region>
 }
 
-priv fn default_config() -> Config {
-    Config {
+priv fn default_flags() -> Flags {
+    Flags {
         model_path: ""
         in_path: ""
         out_path: ""
-        bg_arg: "transparent"
-        feather: 0
-        decontaminate: false
+        bg: BgArg.Transparent
+        fx: rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges: false }
         stats: false
         raw_alpha_path: ""
         raw_alpha_dir: ""
         delta_skip: false
-        motion_thresh: 0.03
-        edge_thresh: 0.018
-        cut_thresh: 0.06
-        keyframe_interval: 8
+        limits: rmbg.matting.ReuseLimits { motion: 0.03, edge: 0.018, cut: 0.06, uncertain: 0.25, interval: 8 }
+        smooth: false
         verify_weights: false
         bench: false
         bench_dir: ""
@@ -60,19 +79,15 @@ priv fn default_config() -> Config {
         video_frames: 0
         smoke: false
         show_help: false
-        format: ""
+        format: .None
+        quality: .None
         trim: false
-        pad: ""
-        canvas: ""
-        shadow: false
-        shadow_opacity: ""
+        pad: .None
+        canvas: .None
+        shadow_opacity: .None
         codec: "auto"
-        refine_edges: false
-        smooth: false
-        uncertain_thresh: 0.25
-        quality: ""
         zoom: false
-        region_arg: ""
+        area: .None
     }
 }
 
@@ -99,135 +114,198 @@ priv fn parse_threshold(val: str, flag: str) -> f32 fails { CliError } {
 
 priv const MAX_FEATHER: u64 = 256
 
-priv fn parse_args(args: [str]) -> Config fails { CliError } {
-    let cfg = default_config()
+priv const MAX_CANVAS_PIXELS: u64 = 64000000
+
+priv fn hex_nibble(b: u8) -> u32 fails { CliError } {
+    if (b >= 48 && b <= 57) { return (b - 48).to_u32() }
+    if (b >= 65 && b <= 70) { return (b - 55).to_u32() }
+    if (b >= 97 && b <= 102) { return (b - 87).to_u32() }
+    fail CliError { message: "invalid hex digit in --bg color" }
+}
+
+priv fn parse_hex_rgb(s: str) -> (u8, u8, u8) fails { CliError } {
+    if (s.len() != 7 || s.byte(0) != 35) {
+        fail CliError { message: "expected #RRGGBB hex color" }
+    }
+    let r = (hex_nibble(s.byte(1))? << 4) | hex_nibble(s.byte(2))?
+    let g = (hex_nibble(s.byte(3))? << 4) | hex_nibble(s.byte(4))?
+    let b = (hex_nibble(s.byte(5))? << 4) | hex_nibble(s.byte(6))?
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+priv fn parse_blur_radius(s: str) -> u32 fails { CliError } {
+    let rest = s[5..s.len()]
+    let v = try { std.num.parse_u64(rest)? } catch {
+        std.Malformed { .. } => fail CliError { message: "invalid blur radius in --bg $s" }
+        std.Overflow => fail CliError { message: "blur radius out of range in --bg $s" }
+    }
+    if (v < 1 || v > 64) {
+        fail CliError { message: "blur radius must be in 1..=64" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_bg(arg: str) -> BgArg fails { CliError } {
+    let low = lower_ascii(arg)
+    if (low == "" || low == "transparent") { return BgArg.Transparent }
+    if (low.starts_with("blur:")) { return BgArg.Blur { radius: parse_blur_radius(low)? } }
+    if (arg.starts_with("#")) {
+        let (r, g, b) = parse_hex_rgb(arg)?
+        return BgArg.Solid { r, g, b }
+    }
+    BgArg.File { path: arg.clone() }
+}
+
+priv fn parse_format(val: str) -> ImageFormat fails { CliError } {
+    let low = lower_ascii(val)
+    if (low == "png") { return ImageFormat.Png }
+    if (low == "webp") { return ImageFormat.Webp }
+    if (low == "jpg" || low == "jpeg") { return ImageFormat.Jpeg }
+    fail CliError { message: "--format must be png, webp or jpg" }
+}
+
+priv fn parse_quality(val: str) -> u32 fails { CliError } {
+    let v = parse_u64_flag(val, "--quality")?
+    if (v < 1 || v > 100) { fail CliError { message: "--quality must be in 1..=100" } }
+    v.to_u32()
+}
+
+priv fn parse_feather(val: str) -> u32 fails { CliError } {
+    let v = parse_u64_flag(val, "--feather")?
+    if (v > MAX_FEATHER) { fail CliError { message: "--feather must be in 0..=$MAX_FEATHER" } }
+    v.to_u32()
+}
+
+priv fn parse_small(val: str, flag: str) -> u32 fails { CliError } {
+    let v = parse_u64_flag(val, flag)?
+    if (v > 16384) { fail CliError { message: "$flag value is too large: $val" } }
+    v.to_u32()
+}
+
+priv fn parse_pad(val: str) -> Pad fails { CliError } {
+    let percent = val.ends_with("%")
+    let digits = if (percent) { val[0..val.len() - 1].clone() } else { val.clone() }
+    let amount = parse_small(digits, "--pad")?
+    if (percent && amount > 100) { fail CliError { message: "--pad percent must be in 0..=100" } }
+    Pad { amount, percent }
+}
+
+priv fn parse_canvas(val: str) -> Canvas fails { CliError } {
+    let parts = lower_ascii(val).split("x")
+    if (parts.len() != 2) { fail CliError { message: "expected --canvas WxH, got $val" } }
+    let w = parse_small(parts[0], "--canvas")?
+    let h = parse_small(parts[1], "--canvas")?
+    if (w == 0 || h == 0) { fail CliError { message: "--canvas sides must be at least 1" } }
+    if (w.to_u64() * h.to_u64() > MAX_CANVAS_PIXELS) { fail CliError { message: "--canvas is limited to 64 million pixels" } }
+    Canvas { w, h }
+}
+
+priv fn parse_opacity(val: str) -> f32 fails { CliError } {
+    let v = parse_f32_flag(val, "--shadow-opacity")?
+    if (!(v > 0.0 && v <= 1.0)) { fail CliError { message: "--shadow-opacity must be above 0 and at most 1" } }
+    v
+}
+
+priv fn parse_codec(val: str) -> str fails { CliError } {
+    let codec = lower_ascii(val)
+    if (codec != "auto" && codec != "prores" && codec != "vp9" && codec != "qtrle" && codec != "h264") {
+        fail CliError { message: "invalid --codec $val: expected auto, prores, vp9, qtrle or h264" }
+    }
+    codec
+}
+
+priv fn parse_region_flag(val: str) -> rmbg.matting.Region fails { CliError } {
+    try { rmbg.matting.parse_region(val)? } catch {
+        rmbg.matting.RegionError.Malformed => fail CliError { message: "invalid --region $val: expected X,Y,W,H in pixels" }
+        rmbg.matting.RegionError.Empty => fail CliError { message: "--region $val is empty: W and H must be at least 1" }
+    }
+}
+
+// The argument after `flag`, which is at `i`.
+priv fn next_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    i += 1
+    if (i >= args.len()) { fail CliError { message: "missing value for $flag" } }
+    args[i].clone()
+}
+
+priv fn parse_args(args: [str]) -> Flags fails { CliError } {
+    let f = default_flags()
     let i: u64 = 0
     while (i < args.len()) {
         let a = args[i]
         if (a == "--help" || a == "-h") {
-            cfg.show_help = true
-            return cfg
+            f.show_help = true
+            return f
         } else if (a == "--smoke") {
-            cfg.smoke = true
+            f.smoke = true
         } else if (a == "--delta-skip") {
-            cfg.delta_skip = true
+            f.delta_skip = true
         } else if (a == "--decontaminate") {
-            cfg.decontaminate = true
-        } else if (a == "--stats") {
-            cfg.stats = true
-        } else if (a == "--verify-weights") {
-            cfg.verify_weights = true
-        } else if (a == "--bench") {
-            cfg.bench = true
-        } else if (a == "--model") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --model" } }
-            cfg.model_path = args[i].clone()
-        } else if (a == "--in") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --in" } }
-            cfg.in_path = args[i].clone()
-        } else if (a == "--out") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --out" } }
-            cfg.out_path = args[i].clone()
-        } else if (a == "--bg") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --bg" } }
-            cfg.bg_arg = args[i].clone()
-        } else if (a == "--feather") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --feather" } }
-            let radius = parse_u64_flag(args[i], "--feather")?
-            if (radius > MAX_FEATHER) { fail CliError { message: "--feather must be in 0..=$MAX_FEATHER" } }
-            cfg.feather = radius.to_u32()
-        } else if (a == "--raw-alpha") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha" } }
-            cfg.raw_alpha_path = args[i].clone()
-        } else if (a == "--raw-alpha-dir") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha-dir" } }
-            cfg.raw_alpha_dir = args[i].clone()
-        } else if (a == "--motion-thresh") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --motion-thresh" } }
-            cfg.motion_thresh = parse_threshold(args[i], "--motion-thresh")?
-        } else if (a == "--edge-thresh") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --edge-thresh" } }
-            cfg.edge_thresh = parse_threshold(args[i], "--edge-thresh")?
-        } else if (a == "--cut-thresh") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --cut-thresh" } }
-            cfg.cut_thresh = parse_threshold(args[i], "--cut-thresh")?
-        } else if (a == "--keyframe-interval") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --keyframe-interval" } }
-            cfg.keyframe_interval = parse_u64_flag(args[i], "--keyframe-interval")?
-        } else if (a == "--bench-dir") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --bench-dir" } }
-            cfg.bench_dir = args[i].clone()
-        } else if (a == "--bench-video") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --bench-video" } }
-            cfg.bench_video = args[i].clone()
-        } else if (a == "--video-frames") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --video-frames" } }
-            cfg.video_frames = parse_u64_flag(args[i], "--video-frames")?
-        } else if (a == "--format") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --format" } }
-            cfg.format = args[i].clone()
-        } else if (a == "--trim") {
-            cfg.trim = true
-        } else if (a == "--pad") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --pad" } }
-            cfg.pad = args[i].clone()
-        } else if (a == "--canvas") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --canvas" } }
-            cfg.canvas = args[i].clone()
-        } else if (a == "--shadow") {
-            cfg.shadow = true
-        } else if (a == "--shadow-opacity") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --shadow-opacity" } }
-            cfg.shadow = true
-            cfg.shadow_opacity = args[i].clone()
-        } else if (a == "--codec") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --codec" } }
-            let codec = lower_ascii(args[i])
-            if (codec != "auto" && codec != "prores" && codec != "vp9" && codec != "qtrle" && codec != "h264") {
-                fail CliError { message: "invalid --codec ${args[i]}: expected auto, prores, vp9, qtrle or h264" }
-            }
-            cfg.codec = codec
+            f.fx.decontaminate = true
         } else if (a == "--refine-edges") {
-            cfg.refine_edges = true
+            f.fx.refine_edges = true
+        } else if (a == "--stats") {
+            f.stats = true
+        } else if (a == "--verify-weights") {
+            f.verify_weights = true
+        } else if (a == "--bench") {
+            f.bench = true
+        } else if (a == "--trim") {
+            f.trim = true
         } else if (a == "--smooth") {
-            cfg.smooth = true
-        } else if (a == "--uncertain-thresh") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --uncertain-thresh" } }
-            cfg.uncertain_thresh = parse_threshold(args[i], "--uncertain-thresh")?
-        } else if (a == "--quality") {
-            i += 1
-            if (i >= args.len()) { fail CliError { message: "missing value for --quality" } }
-            cfg.quality = args[i].clone()
+            f.smooth = true
         } else if (a == "--zoom") {
-            cfg.zoom = true
+            f.zoom = true
+        } else if (a == "--shadow") {
+            if (f.shadow_opacity.is_none()) { f.shadow_opacity = .Some(rmbg.core.DEFAULT_SHADOW_OPACITY) }
+        } else if (a == "--shadow-opacity") {
+            f.shadow_opacity = .Some(parse_opacity(next_value(args, mut i, a)?)?)
+        } else if (a == "--model") {
+            f.model_path = next_value(args, mut i, a)?
+        } else if (a == "--in") {
+            f.in_path = next_value(args, mut i, a)?
+        } else if (a == "--out") {
+            f.out_path = next_value(args, mut i, a)?
+        } else if (a == "--bg") {
+            f.bg = parse_bg(next_value(args, mut i, a)?)?
+        } else if (a == "--feather") {
+            f.fx.feather = parse_feather(next_value(args, mut i, a)?)?
+        } else if (a == "--raw-alpha") {
+            f.raw_alpha_path = next_value(args, mut i, a)?
+        } else if (a == "--raw-alpha-dir") {
+            f.raw_alpha_dir = next_value(args, mut i, a)?
+        } else if (a == "--motion-thresh") {
+            f.limits.motion = parse_threshold(next_value(args, mut i, a)?, a)?
+        } else if (a == "--edge-thresh") {
+            f.limits.edge = parse_threshold(next_value(args, mut i, a)?, a)?
+        } else if (a == "--cut-thresh") {
+            f.limits.cut = parse_threshold(next_value(args, mut i, a)?, a)?
+        } else if (a == "--uncertain-thresh") {
+            f.limits.uncertain = parse_threshold(next_value(args, mut i, a)?, a)?
+        } else if (a == "--keyframe-interval") {
+            f.limits.interval = parse_u64_flag(next_value(args, mut i, a)?, a)?
+        } else if (a == "--bench-dir") {
+            f.bench_dir = next_value(args, mut i, a)?
+        } else if (a == "--bench-video") {
+            f.bench_video = next_value(args, mut i, a)?
+        } else if (a == "--video-frames") {
+            f.video_frames = parse_u64_flag(next_value(args, mut i, a)?, a)?
+        } else if (a == "--format") {
+            f.format = .Some(parse_format(next_value(args, mut i, a)?)?)
+        } else if (a == "--quality") {
+            f.quality = .Some(parse_quality(next_value(args, mut i, a)?)?)
+        } else if (a == "--pad") {
+            f.pad = .Some(parse_pad(next_value(args, mut i, a)?)?)
+        } else if (a == "--canvas") {
+            f.canvas = .Some(parse_canvas(next_value(args, mut i, a)?)?)
+        } else if (a == "--codec") {
+            f.codec = parse_codec(next_value(args, mut i, a)?)?
         } else if (a == "--region") {
-            i += 1
-            if (i >= args.len() || args[i].is_empty()) { fail CliError { message: "missing value for --region" } }
-            cfg.region_arg = args[i].clone()
+            f.area = .Some(parse_region_flag(next_value(args, mut i, a)?)?)
         } else {
             fail CliError { message: "unknown argument: $a" }
         }
         i += 1
     }
-    cfg
+    f
 }

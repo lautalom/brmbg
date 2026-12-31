@@ -251,6 +251,9 @@ ln -s still.mp4 link.mp4
 refuse "output linking to the input refused" "overwrite an input" --out link.mp4 --bg '#000000'
 cp "$PHOTO" bg.jpg && ln -s bg.jpg bg.mp4
 refuse "output linking to the --bg image refused" "overwrite an input" --out bg.mp4 --bg bg.jpg
+mkdir masks && ffmpeg -v error -i bg.jpg -frames:v 1 masks/frame_000002.png
+refuse "mask over the --bg image refused" "overwrite an input" --out x.mov --bg masks/frame_000002.png --raw-alpha-dir masks
+refuse "unreadable --bg image refused" "failed to read background" --out x.mov --bg none.png
 refuse "NaN threshold refused" "--motion-thresh must be" --out x.mov --motion-thresh nan
 refuse "negative threshold refused" "--edge-thresh must be" --out x.mov --edge-thresh -1
 refuse "--smooth with a zero cut threshold refused" "--smooth needs" --out x.mov --smooth --cut-thresh 0

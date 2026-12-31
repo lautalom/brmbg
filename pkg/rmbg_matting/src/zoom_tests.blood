@@ -1,0 +1,111 @@
+namespace rmbg.matting
+
+priv fn blank(n: u64) -> Vec<u8> {
+    std.Vec.zeroed_u8(n)
+}
+
+priv fn paint(mut m: Vec<u8>, stride: u64, x: u64, y: u64, w: u64, h: u64, v: u8) {
+    for j in y..y + h {
+        for i in x..x + w {
+            m[j * stride + i] = v
+        }
+    }
+}
+
+priv fn region_error(s: str) -> Option<RegionError> {
+    try {
+        let _ = parse_region(s)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "region parsing and clipping" {
+    assert region_error("1,2,3") == .Some(RegionError.Malformed)
+    assert region_error("1,2,3,4,5") == .Some(RegionError.Malformed)
+    assert region_error("a,2,3,4") == .Some(RegionError.Malformed)
+    assert region_error("0,0,2000000000,4") == .Some(RegionError.Malformed)
+    assert region_error("0,0,0,4") == .Some(RegionError.Empty)
+    assert region_error("0,0,4,-1") == .Some(RegionError.Empty)
+    assert region_error("-5,0,20,10").is_none()
+    assert clip_region(Region { x: -5, y: 90, w: 20, h: 30 }, 100, 100) == .Some(rmbg.core.Box { x: 0, y: 90, w: 15, h: 10 })
+    assert clip_region(Region { x: 100, y: 0, w: 5, h: 5 }, 100, 100).is_none()
+    assert clip_region(Region { x: -5, y: 0, w: 5, h: 5 }, 100, 100).is_none()
+    assert context_crop(rmbg.core.Box { x: 0, y: 50, w: 40, h: 20 }, 100, 100) == rmbg.core.Box { x: 0, y: 48, w: 44, h: 24 }
+}
+
+test "subject box spans every subject" {
+    let m = blank(10000)
+    assert subject_box(m.view_of(), 100, 100).is_none()
+    paint(mut m, 100, 10, 20, 5, 5, 255u8)
+    paint(mut m, 100, 60, 70, 4, 2, ZOOM_BOX_ALPHA)
+    paint(mut m, 100, 90, 90, 3, 3, ZOOM_BOX_ALPHA - 1u8)
+    assert subject_box(m.view_of(), 100, 100) == .Some(rmbg.core.Box { x: 10, y: 20, w: 54, h: 52 })
+}
+
+test "zoom crop geometry" {
+    // A quarter of the longer side all round.
+    assert zoom_crop(rmbg.core.Box { x: 1000, y: 1000, w: 200, h: 400 }, 4000, 3000) == .Some(rmbg.core.Box { x: 900, y: 900, w: 400, h: 600 })
+    // Kept inside the image at both ends.
+    assert zoom_crop(rmbg.core.Box { x: 0, y: 2600, w: 400, h: 400 }, 4000, 3000) == .Some(rmbg.core.Box { x: 0, y: 2400, w: 600, h: 600 })
+    // Tiny subjects still get 128 px.
+    assert zoom_crop(rmbg.core.Box { x: 500, y: 500, w: 2, h: 2 }, 4000, 3000) == .Some(rmbg.core.Box { x: 437, y: 437, w: 128, h: 128 })
+    // Exactly 1.5x per side zooms, a hair less does not.
+    assert zoom_crop(rmbg.core.Box { x: 100, y: 100, w: 400, h: 400 }, 900, 900).is_some()
+    assert zoom_crop(rmbg.core.Box { x: 100, y: 100, w: 400, h: 400 }, 899, 900).is_none()
+    assert zoom_crop(rmbg.core.Box { x: 0, y: 0, w: 100, h: 100 }, 100, 100).is_none()
+}
+
+test "zoom blend fades across the margin only inside the image" {
+    let crop = rmbg.core.Box { x: 0, y: 2, w: 8, h: 6 }
+    let subject = rmbg.core.Box { x: 0, y: 4, w: 5, h: 2 }
+    let part = Vec.filled<u8>(48, 200)
+    let out = blend_zoom(10, 10, crop, subject, part.view_of())
+    // Left edge is the image border: full weight. Right margin of 3 ramps down.
+    assert out[4 * 10] == 200u8
+    assert out[4 * 10 + 4] == 200u8
+    assert out[4 * 10 + 5] == 150u8
+    assert out[4 * 10 + 7] == 50u8
+    assert out[2 * 10] == 67u8
+    assert out[4 * 10 + 8] == 0u8
+    assert out[1 * 10] == 0u8
+}
+
+test "zoom is rejected when the second pass loses a subject or balloons" {
+    let crop = rmbg.core.Box { x: 0, y: 0, w: 40, h: 40 }
+    let first = blank(1600)
+    paint(mut first, 40, 2, 2, 10, 10, 255u8)
+    paint(mut first, 40, 20, 20, 10, 10, 255u8)
+    assert zoom_agrees(first.view_of(), 40, crop, first.view_of())
+    let one = blank(1600)
+    paint(mut one, 40, 2, 2, 10, 10, 255u8)
+    assert !zoom_agrees(first.view_of(), 40, crop, one.view_of())
+    assert !zoom_agrees(first.view_of(), 40, crop, blank(1600).view_of())
+    assert !zoom_agrees(first.view_of(), 40, crop, Vec.filled<u8>(1600, 255).view_of())
+    assert !zoom_agrees(blank(1600).view_of(), 40, crop, one.view_of())
+    // Trimming part of a connected piece is allowed: the second pass knows better.
+    let joined = blank(1600)
+    paint(mut joined, 40, 5, 5, 10, 30, 255u8)
+    let top = blank(1600)
+    paint(mut top, 40, 5, 5, 10, 8, 255u8)
+    assert zoom_agrees(joined.view_of(), 40, crop, top.view_of())
+}
+
+test "region matte keeps only the rectangle" {
+    let crop = rmbg.core.Box { x: 1, y: 1, w: 4, h: 4 }
+    let keep = rmbg.core.Box { x: 2, y: 2, w: 2, h: 2 }
+    let m = region_matte(6, 6, crop, keep, Vec.filled<u8>(16, 9).view_of())
+    assert m[2 * 6 + 2] == 9u8
+    assert m[3 * 6 + 3] == 9u8
+    assert m[1 * 6 + 2] == 0u8
+    assert m[4 * 6 + 4] == 0u8
+    let all = Vec.filled<u8>(36, 7)
+    copy_outside(mut all, Vec.filled<u8>(36, 0).view_of(), 6, 1, keep)
+    assert all[2 * 6 + 3] == 7u8
+    assert all[2 * 6 + 4] == 0u8
+    let pairs = Vec.filled<u8>(72, 7)
+    copy_outside(mut pairs, Vec.filled<u8>(72, 3).view_of(), 6, 2, keep)
+    assert pairs[(3 * 6 + 3) * 2 + 1] == 7u8
+    assert pairs[(3 * 6 + 4) * 2] == 3u8
+}

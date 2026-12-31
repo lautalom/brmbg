@@ -1,0 +1,62 @@
+namespace rmbg.cli
+
+priv const MODEL_FILE: str = "isnet-general-use.fp16.rmbg"
+
+// Where the model is looked for when --model is absent, in order.
+priv fn model_candidates(env_model: Option<str>, exe: Option<str>, xdg: Option<str>, home: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if env_model is .Some(p) {
+        if (!p.is_empty()) { out.push(p.clone()) }
+    }
+    if exe is .Some(p) {
+        out.push(std.path.join(parent_dir(p), MODEL_FILE))
+    }
+    // The XDG spec says to ignore a relative XDG_DATA_HOME.
+    let data_home = ""
+    if xdg is .Some(p) {
+        if (p.starts_with("/")) { data_home = p.clone() }
+    }
+    if (data_home.is_empty()) {
+        if home is .Some(p) {
+            if (!p.is_empty()) { data_home = std.path.join(p, ".local/share") }
+        }
+    }
+    if (!data_home.is_empty()) {
+        out.push(std.path.join(std.path.join(data_home, "brmbg"), MODEL_FILE))
+    }
+    out
+}
+
+priv fn resolve_model(flag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    if (!flag.is_empty()) { return flag.clone() }
+    // Falling through would silently run a different model than the one asked for.
+    if std.sys.Env.var("BRMBG_MODEL") is .Some(p) {
+        if (!p.is_empty() && file_key(p).is_none()) {
+            fail CliError { message: "BRMBG_MODEL points to a missing file: $p" }
+        }
+    }
+    let exe: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let tried = model_candidates(std.sys.Env.var("BRMBG_MODEL"), exe, std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+    for p in tried {
+        if (file_key(p).is_some()) { return p.clone() }
+    }
+    let msg = "no model found; pass --model <weights.rmbg> or set BRMBG_MODEL. Tried:"
+    for p in tried {
+        msg.push("\n  $p")
+    }
+    fail CliError { message: msg }
+}
+
+// Checks the whole model file, including each tensor's checksum.
+priv fn verify_model(path: str) needs { std.sys.Fs } fails { CliError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read weights for verification" }
+    }
+    let _ = try { rmbg.core.parse_manifest(raw, true)? } catch {
+        e => fail CliError { message: "weight manifest verification failed: $e" }
+    }
+}

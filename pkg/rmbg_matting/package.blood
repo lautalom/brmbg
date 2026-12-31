@@ -1,0 +1,10 @@
+Package {
+    name: "rmbg.matting"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "rmbg.core", caps: [] }
+        Dep { name: "rmbg.metal", caps: [], allow_ffi: true }
+    ]
+}

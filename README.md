@@ -138,15 +138,17 @@ Raising the thresholds is faster and less accurate. Values tuned for v0.1.0 do n
 
 ## Architecture
 
-- `pkg/rmbg_core` (`caps: []`, pure Blood): `pkg/image` codec wrapper, `.rmbg` v1 manifest/CRC-32 validator, resize/normalize, NaN/Inf-safe alpha sanitization and feathering, RGBA compositing, `TemporalScheduler`, IoU/MAE metrics, and JSONL benchmark structs.
-- `pkg/rmbg_metal` (`caps: []`, `ffi: ["rmbg_metal_*"]`): Cross-platform GPU engine behind a `linear struct MetalEngine` (compile-time leak prevention).
-  - macOS (`csrc/metal_engine.m`): Objective-C/Metal backend compiled against `Metal.framework` and `Foundation.framework`. Memory-maps `.rmbg` weights zero-copy with `newBufferWithBytesNoCopy:` (16 KiB aligned) and compiles MSL kernels at runtime via `newLibraryWithSource:` (no `Xcode.app` required).
+- `pkg/rmbg_core` (`caps: []`, pure Blood): image decoding and encoding on top of `pkg/image`, EXIF orientation, the `.rmbg` v1 manifest and CRC-32 validator, and product layouts (trim, padding, canvas, shadow).
+- `pkg/rmbg_metal` (`caps: []`, `ffi: ["rmbg_metal_*"]`): the GPU engine. Blood code uses the `Engine` service, which tests replace with a fake. A `linear struct MetalEngine` owns the open engine, so the compiler rejects code that forgets to close it.
+  - `csrc/engine_core.c` is shared by both systems: it validates the model file and the arguments, keeps the state between video frames and orders the passes. It drives a GPU through the functions in `csrc/engine_backend.h`.
+  - macOS (`csrc/metal_engine.m`): Metal backend compiled against `Metal.framework` and `Foundation.framework`. Memory-maps `.rmbg` weights zero-copy with `newBufferWithBytesNoCopy:` (16 KiB aligned) and compiles MSL kernels at runtime via `newLibraryWithSource:` (no `Xcode.app` required).
   - Linux (`csrc/vulkan_engine.c`, `csrc/kernels.comp`): Vulkan 1.2 backend using buffer device addresses, 128-byte push constants, and 36 precompiled SPIR-V compute shaders (including `VK_VALVE_shader_mixed_float_dot_product` variants with portable FP16 fallback). Loads `libvulkan.so.1` at runtime with `dlopen` and compiles against bundled Apache-2.0 Khronos headers (`csrc/vulkan`, `csrc/vk_video`).
-- `pkg/rmbg_cli` (`caps: [.Fs, .Stdio, .Env, .Process, .Clock]`, no `.Net`): CLI for single images, batch directories, streaming `ffmpeg` video, `--bg blur:<r>`, `--decontaminate`, `--stats`, and `--bench` JSONL output.
+- `pkg/rmbg_matting` (`caps: []`): cuts out one photo (`cutout.blood`, including `--zoom` and `--region`) or a video frame by frame (`video.blood`, including `--delta-skip`). It has no access to files.
+- `pkg/rmbg_cli` (`caps: [.Fs, .Stdio, .Env, .Process, .Clock]`, no `.Net`): `args.blood` reads the flags, `plan.blood` checks them and refuses what cannot work before the engine opens, and the image, video and bench modes run the plan. `video_io.blood` owns the `ffprobe` and `ffmpeg` child processes.
 
 ## Zero-network guarantee
 
-All three packages omit `.Net` in `package.blood`, so the Blood compiler rejects any code that requests `std.sys.Net`.
+All four packages omit `.Net` in `package.blood`, so the Blood compiler rejects any code that requests `std.sys.Net`.
 
 - macOS `otool -L ./brmbg`: links only `Metal`, `Foundation`, `CoreFoundation`, `libobjc`, and `libSystem`.
 - Linux `ldd ./brmbg`: links only `libc.so.6`, `linux-vdso.so.1`, and `ld-linux-x86-64.so.2`.
@@ -168,7 +170,7 @@ blood test
 
 Build first on Linux: `blood test` needs the generated shader headers. `tools/build.sh` runs `tools/shaders.sh` on Linux to compile `pkg/rmbg_metal/csrc/kernels.comp` into SPIR-V headers, then runs `blood build rmbg.cli.main --release --opt z --lto full -o ./brmbg`.
 
-With the weights and test files in place, `bench/check_images.sh` and `bench/check_video.sh` test the built binary end to end.
+With the weights and test files in place, `bench/check_images.sh` and `bench/check_video.sh` test the built binary end to end. `bench/check_engine.sh` tests the C engine; with `HOST_ONLY=1` it needs neither a GPU nor the weights.
 
 ## Model, weights export, and license
 

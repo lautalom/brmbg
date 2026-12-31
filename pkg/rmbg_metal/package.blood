@@ -3,6 +3,9 @@ Package {
     version: "0.1.0"
     caps: []
     test_caps: []
+    deps: [
+        Dep { name: "rmbg.core", caps: [] }
+    ]
     ffi: Ffi {
         symbols: ["rmbg_metal_*"]
         macos: Link {

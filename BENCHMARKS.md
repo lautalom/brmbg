@@ -170,7 +170,7 @@ The 10 s 1080p bench clip with a transparent background:
 
 ### Edge refinement
 
-`bench/edge_quality.py` runs the Vulkan kernels on synthetic mattes with known alpha (12 scenes, 4096x3072). Values are mean absolute error in the edge band, in 8-bit levels.
+`bench/edge_quality.py` runs the GPU kernels on synthetic mattes with known alpha (12 scenes, 4096x3072). Values are mean absolute error in the edge band, in 8-bit levels.
 
 | Blur added to the 1024x1024 mask | Default | `--refine-edges` |
 | --- | ---: | ---: |
@@ -182,7 +182,7 @@ Real photos gain less. Window frames in `04_busy_street.jpg` and earrings in `01
 
 ### Decontamination
 
-`bench/decontaminate_quality.py` runs the Vulkan kernels on 12 synthetic scenes with a known foreground color. Values are the mean absolute color error at soft pixels, in 8-bit levels. The kernel's constants were tuned on these scenes and the bench photos.
+`bench/decontaminate_quality.py` runs the GPU kernels on 12 synthetic scenes with a known foreground color. Values are the mean absolute color error at soft pixels, in 8-bit levels. The kernel's constants were tuned on these scenes and the bench photos.
 
 | Alpha given to the kernel | No decontamination | v0.1.0 | v2 |
 | --- | ---: | ---: | ---: |
@@ -220,10 +220,11 @@ With `--bg '#ffffff'`, in bytes:
 
 1. `blood check`: `ok: check` (macOS and Linux).
 2. `blood lint`: `ok: 0 lint findings` (macOS and Linux).
-3. `blood test`: `64/64` passed on macOS Metal and on Linux Radeon 890M Vulkan.
-4. `package.blood` capabilities omit `.Net` across all three packages:
+3. `blood test`: `76/76` passed on macOS Metal and on Linux Radeon 890M Vulkan.
+4. `package.blood` capabilities omit `.Net` across all four packages:
    - `pkg/rmbg_core/package.blood`: `caps: []`, `test_caps: []`, `Dep { name: "image", source: .Blood, caps: [] }`
    - `pkg/rmbg_metal/package.blood`: `caps: []`, `test_caps: []`, `ffi: Ffi { symbols: ["rmbg_metal_*"], ... }`
+   - `pkg/rmbg_matting/package.blood`: `caps: []`, `test_caps: []`
    - `pkg/rmbg_cli/package.blood`: `caps: [.Fs, .Stdio, .Env, .Process, .Clock]`, `Dep { name: "rmbg.metal", caps: [], allow_ffi: true }`
 5. macOS `otool -L ./brmbg` links only `Metal.framework`, `Foundation.framework`, `libSystem.B.dylib`, `CoreFoundation.framework`, and `libobjc.A.dylib`.
 6. Linux `ldd ./brmbg` links only `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`. (`libvulkan.so.1` is loaded at runtime with `dlopen`.)
