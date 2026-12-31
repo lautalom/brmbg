@@ -1,0 +1,12 @@
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":136.13742065429688,"wall_ms":146.45491}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":129.7900848388672,"wall_ms":131.194033}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":125.91423797607422,"wall_ms":128.945188}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":138.96011352539062,"wall_ms":158.091618}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":139.97454833984375,"wall_ms":173.518829}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"full","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":196.941768,"single_image_median_ms":146.45491,"single_image_mean_ms":147.64091560000003,"video_frames":300,"video_total_s":41.29885508700001,"video_fps":7.264123893217407,"keyframes":300,"skipped":0,"skip_ratio":0.0,"peak_rss_bytes":177602560,"peak_rss_mb":169.375}
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":138.29425048828125,"wall_ms":151.218049}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":136.1946563720703,"wall_ms":137.258888}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":129.68792724609375,"wall_ms":133.024067}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":142.33676147460938,"wall_ms":161.948788}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":139.9237823486328,"wall_ms":173.715933}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"delta-skip","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":175.061393,"single_image_median_ms":151.218049,"single_image_mean_ms":151.43314500000002,"video_frames":300,"video_total_s":25.677146002,"video_fps":11.683541464329132,"keyframes":163,"skipped":137,"skip_ratio":0.45666666666666667,"peak_rss_bytes":177119232,"peak_rss_mb":168.9140625}

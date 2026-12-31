@@ -4,39 +4,37 @@ Local image and video background removal for Mac and Linux, written in Blood (`v
 
 ![Visual comparison of rembg CPU, brmbg cutouts, studio bokeh plus color decontamination, and 10x amplified alpha error](bench/results/showcase_contact_sheet.png)
 
-v0.1.0 measurements:
+v0.2.0 measurements:
 
 | Metric (same 5 photos up to 4K + 300-frame 1080p clip) | `brmbg` Linux (Radeon 890M, Vulkan) | `brmbg` Mac (Apple M6, Metal) | `rembg` CoreML (M6) | `rembg` CPU (M6) |
 | --- | ---: | ---: | ---: | ---: |
-| Binary / venv size (excluding weights) | **1.15 MB** (`1,210,864 B`) | **0.78 MB** (`820,818 B`) | 342.2 MiB | 342.2 MiB |
+| Binary / venv size (excluding weights) | **1.73 MiB** (`1,808,880 B`) | **1.19 MiB** (`1,252,450 B`) | 342.2 MiB | 342.2 MiB |
 | Weights (`isnet-general-use`) | **84.0 MiB** FP16 | **84.0 MiB** FP16 | 170.4 MiB FP32 | 170.4 MiB FP32 |
-| Cold start (init + warmup) | **350 ms** | **110 ms** | 6,633 ms | 1,316 ms |
-| Single-image median (5 photos) | **286 ms** (`138-156 ms` standalone) | **86 ms** | 204 ms | 702 ms |
-| Video FPS (1080p, `--delta-skip`) | **8.24 FPS** (`4.75` full) | **17.21 FPS** (`11.90` full) | 6.05 FPS | 1.48 FPS |
-| Peak RSS (full bench run) | **169 MiB** | **409 MiB** | 2,742 MiB | 3,147 MiB |
+| Cold start (init + warmup) | **175 ms** | **107 ms** | 6,633 ms | 1,316 ms |
+| Single-image median (5 photos) | **151 ms** | **85 ms** | 204 ms | 702 ms |
+| Video FPS (1080p, `--delta-skip`) | **11.68 FPS** (`7.26` full) | **21.00 FPS** (`12.63` full) | 6.05 FPS | 1.48 FPS |
+| Peak RSS (full bench run) | **169 MiB** | **478 MiB** | 2,742 MiB | 3,147 MiB |
 
-Linux Vulkan and macOS Metal match within 1/255 max pixel difference across all 5 test photos (`IoU 0.9992-0.999996`, `MAE <= 0.000043`). The table shows v0.1.0; numbers for the unreleased v2 code are in [BENCHMARKS.md](BENCHMARKS.md#v2-unreleased). See [BENCHMARKS.md](BENCHMARKS.md) for per-photo results, methodology, and zero-network verification.
+Linux Vulkan and macOS Metal match within 1/255 max pixel difference across all 5 test photos (`IoU 0.9992-0.999996`, `MAE <= 0.000043`). See [BENCHMARKS.md](BENCHMARKS.md) for per-photo results, methodology, and zero-network verification.
 
 ## Install
 
 | Platform | Requirements |
 | --- | --- |
-| **Linux** | x86-64, glibc, and a Vulkan 1.2 driver (`libvulkan.so.1`) supporting FP16, INT8, and buffer device addresses |
-| **Mac** | Apple Silicon (`arm64`) and macOS with Metal |
+| **Linux** | x86-64, glibc 2.34 or later, and a Vulkan 1.2 driver (`libvulkan.so.1`) supporting FP16, INT8, and buffer device addresses |
+| **Mac** | Apple Silicon (`arm64`) and macOS 15 or later |
 
 `ffmpeg` and `ffprobe` are needed only for video mode. The FP16 weights file is a separate 84.0 MiB download shared across both platforms.
 
 ```sh
 platform=$([ "$(uname)" = Linux ] && echo linux-x86_64 || echo macos-arm64)
 mkdir brmbg && cd brmbg
-curl -fsSL "https://github.com/lautalom/brmbg/releases/download/v0.1.0/brmbg-0.1.0-$platform.tar.gz" | tar xz
-curl -fLO "https://github.com/lautalom/brmbg/releases/download/v0.1.0/isnet-general-use.fp16.rmbg"
-./brmbg --model isnet-general-use.fp16.rmbg --in photo.jpg --out cut.png
+curl -fsSL "https://github.com/lautalom/brmbg/releases/download/v0.2.0/brmbg-0.2.0-$platform.tar.gz" | tar xz
+curl -fLO "https://github.com/lautalom/brmbg/releases/download/v0.2.0/isnet-general-use.fp16.rmbg"
+./brmbg --in photo.jpg --out cut.png
 ```
 
 ## Usage
-
-The v0.1.0 download has none of the options marked (v2). They need a build from source.
 
 ### Photos
 
@@ -50,17 +48,17 @@ The v0.1.0 download has none of the options marked (v2). They need a build from 
 cat photo.jpg | ./brmbg --in - --out - > cut.png
 ```
 
-`--model` is optional (v2). Without it, brmbg uses `$BRMBG_MODEL` (an error if that file is missing). If the variable is not set, it looks for `isnet-general-use.fp16.rmbg` next to the executable and in `$XDG_DATA_HOME/brmbg/` (`~/.local/share/brmbg/` by default). In v0.1.0, pass `--model isnet-general-use.fp16.rmbg`.
+`--model` is optional. Without it, brmbg uses `$BRMBG_MODEL` (an error if that file is missing). If the variable is not set, it looks for `isnet-general-use.fp16.rmbg` next to the executable and in `$XDG_DATA_HOME/brmbg/` (`~/.local/share/brmbg/` by default).
 
-Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientation is applied (v2). Output is PNG, or lossless WebP when `--out` ends in `.webp` (v2, 16384 px per side at most). `--in -` and `--out -` (v2) work with single images only. With `--out -`, status text goes to stderr; `--format webp` or `--format jpg` selects the format for stdout.
+Input can be JPEG, PNG or WebP, up to 67,108,864 pixels, and EXIF orientation is applied. Output is PNG, or lossless WebP when `--out` ends in `.webp` (16384 px per side at most). `--in -` and `--out -` work with single images only. With `--out -`, status text goes to stderr; `--format webp` or `--format jpg` selects the format for stdout.
 
-`--out x.jpg` (v2) writes a JPEG. JPEG has no transparency, so it needs `--bg` with a color, an image or `blur:<r>`. `--quality 1..100` defaults to `92`. Any other extension, such as `.bmp`, is an error unless `--format` is given; a name without an extension is written as PNG.
+`--out x.jpg` writes a JPEG. JPEG has no transparency, so it needs `--bg` with a color, an image or `blur:<r>`. `--quality 1..100` defaults to `92`. Any other extension, such as `.bmp`, is an error unless `--format` is given; a name without an extension is written as PNG.
 
-`--decontaminate` removes the old background's color from soft edges such as hair and fur, for photos and video. It does not change the mask, so background the mask keeps as solid subject stays. In v2 it was rewritten and has a much stronger effect. It can flatten detail in areas the mask leaves half transparent.
+`--decontaminate` removes the old background's color from soft edges such as hair and fur, for photos and video. It does not change the mask, so background the mask keeps as solid subject stays. It was rewritten in v0.2.0 and has a much stronger effect than before. It can flatten detail in areas the mask leaves half transparent.
 
-`--refine-edges` (v2, also for video) uses the full-resolution photo to sharpen the edge of the 1024x1024 mask. It helps with thin, high-contrast detail such as jewelry, window frames and stray hairs. Where the subject and background have similar colors it can leave a ragged edge, so it is off by default.
+`--refine-edges` (also for video) uses the full-resolution photo to sharpen the edge of the 1024x1024 mask. It helps with thin, high-contrast detail such as jewelry, window frames and stray hairs. Where the subject and background have similar colors it can leave a ragged edge, so it is off by default.
 
-### Small subjects and picking one subject (v2)
+### Small subjects and picking one subject
 
 ```sh
 ./brmbg --in photo.jpg --out bird.png --zoom
@@ -72,7 +70,7 @@ Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientati
 
 Both work for photos and batches, not video, and cannot be combined.
 
-### Product photos (v2)
+### Product photos
 
 ```sh
 ./brmbg --in photo.jpg --out shop.png --canvas 2000x2000 --pad 8% --shadow --bg "#FFFFFF"
@@ -92,7 +90,7 @@ Both work for photos and batches, not video, and cannot be combined.
 ./brmbg --in photos_dir --out out_dir --format webp
 ```
 
-One engine is loaded for the whole directory. A file that fails is reported on stderr and the rest continue; the exit code is 1 if any failed (v2). `--format jpg` with `--bg` writes JPEGs. When two inputs would write the same name, such as `a.jpg` and `a.png`, they become `a_jpg.png` and `a_png.png` (v2). brmbg refuses to overwrite an input (v2).
+One engine is loaded for the whole directory. A file that fails is reported on stderr and the rest continue; the exit code is 1 if any failed. `--format jpg` with `--bg` writes JPEGs. When two inputs would write the same name, such as `a.jpg` and `a.png`, they become `a_jpg.png` and `a_png.png`. brmbg refuses to overwrite an input.
 
 ### Video
 
@@ -102,9 +100,9 @@ One engine is loaded for the whole directory. A file that fails is reported on s
 ./brmbg --in clip.mp4 --out out.mp4 --bg "#FFFFFF"
 ```
 
-Needs `ffmpeg` and `ffprobe`. Input and output are local files, not URLs. In v2, source audio is kept (copied when the container accepts the codec, otherwise converted), rotated phone clips come out upright, and an `ffmpeg` failure gives a nonzero exit code with its error text.
+Needs `ffmpeg` and `ffprobe`. Input and output are local files, not URLs. Source audio is kept (copied when the container accepts the codec, otherwise converted), rotated phone clips come out upright, and an `ffmpeg` failure gives a nonzero exit code with its error text.
 
-`--codec auto|prores|vp9|qtrle|h264` (v2) sets the video codec:
+`--codec auto|prores|vp9|qtrle|h264` sets the video codec:
 
 | Output | Transparent | Opaque `--bg` |
 | --- | --- | --- |
@@ -113,11 +111,11 @@ Needs `ffmpeg` and `ffprobe`. Input and output are local files, not URLs. In v2,
 | `.mkv` | VP9 with alpha | H.264 |
 | `.mp4`, `.avi` | not possible | H.264 |
 
-In v0.1.0, transparent `.mov` output was always `qtrle`. To read VP9 alpha back with `ffmpeg`, put `-c:v libvpx-vp9` before `-i`. Processing is 8-bit with no HDR tone mapping, and variable-frame-rate input is written at a constant rate.
+Transparent `.mov` output was always `qtrle` in v0.1.0. To read VP9 alpha back with `ffmpeg`, put `-c:v libvpx-vp9` before `-i`. Processing is 8-bit with no HDR tone mapping, and variable-frame-rate input is written at a constant rate.
 
-`--delta-skip` runs the network on keyframes only and moves the last mask along the estimated motion in between. `--smooth` (v2) blends each mask with the previous one along the motion to reduce flicker, and resets at scene cuts.
+`--delta-skip` runs the network on keyframes only and moves the last mask along the estimated motion in between. `--smooth` blends each mask with the previous one along the motion to reduce flicker, and resets at scene cuts.
 
-| Flag | Default (v2) | Meaning |
+| Flag | Default | Meaning |
 | --- | ---: | --- |
 | `--keyframe-interval` | `8` | Longest run of frames between keyframes |
 | `--motion-thresh` | `0.03` | Keyframe when badly matched blocks exceed this fraction of the subject |

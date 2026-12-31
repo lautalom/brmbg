@@ -1,0 +1,12 @@
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":78.77295684814453,"wall_ms":85.799875}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":77.8113784790039,"wall_ms":78.485709}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":77.88220977783203,"wall_ms":79.601875}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":87.6345443725586,"wall_ms":95.293917}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":79.6343765258789,"wall_ms":110.380875}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"full","device":"Apple M6","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":127.408791,"single_image_median_ms":85.799875,"single_image_mean_ms":89.9124502,"video_frames":300,"video_total_s":23.759064665999997,"video_fps":12.626759690136703,"keyframes":300,"skipped":0,"skip_ratio":0.0,"peak_rss_bytes":501301248,"peak_rss_mb":478.078125}
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":78.76041412353516,"wall_ms":84.692292}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":77.78312683105469,"wall_ms":78.463375}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":77.92124938964844,"wall_ms":79.55075}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":87.744873046875,"wall_ms":95.797042}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":79.63212585449219,"wall_ms":111.523875}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"delta-skip","device":"Apple M6","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":106.74366699999999,"single_image_median_ms":84.692292,"single_image_mean_ms":90.0054668,"video_frames":300,"video_total_s":14.283936375,"video_fps":21.00261385405394,"keyframes":163,"skipped":137,"skip_ratio":0.45666666666666667,"peak_rss_bytes":501481472,"peak_rss_mb":478.25}
