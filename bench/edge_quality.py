@@ -3,20 +3,19 @@
 
 Builds high-resolution alpha mattes (hair strands, fur, hard edges), composites them over
 backgrounds (one close in color to the subject), reduces the alpha to 1024x1024, and upsamples
-it again with the real Vulkan kernels (bench/edge_hook.c): bilinear, then --refine-edges.
+it again with the real GPU kernels (bench/pass_hook.c): bilinear, then --refine-edges.
 
 The network is not involved. "soft N" blurs the 1024 alpha with sigma N to imitate its soft ramps.
 
 Needs numpy and pillow. Run ./tools/shaders.sh first.
 """
 import argparse
-import ctypes
 import pathlib
-import subprocess
-import tempfile
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+
+import pass_hook
 
 def noise(h, w, rng, cells):
     g = rng.random((cells, cells)).astype(np.float32)
@@ -92,28 +91,6 @@ def lowres(a, soft, seed=1, n=1024):
             p = sum(k[i] * np.take(q, np.arange(i, i + n), axis=ax) for i in range(2 * R + 1))
     return np.clip(p, 0, 1).astype(np.float32)
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-
-def load_hook():
-    out = pathlib.Path(tempfile.mkdtemp(prefix='edge_hook_', dir=ROOT / 'scratch')) / 'hook.so'
-    csrc = ROOT / 'pkg/rmbg_metal/csrc'
-    subprocess.run(['cc', '-O2', '-shared', '-fPIC', f'-I{csrc}', str(ROOT / 'bench/edge_hook.c'),
-                    '-o', str(out), '-lm', '-ldl', '-lpthread'], check=True)
-    lib = ctypes.CDLL(str(out))
-
-    def run(img, prob, refine):
-        h, w, ch = img.shape
-        alpha = np.empty((h, w), np.uint8)
-        rc = lib.edge_hook(img.ctypes.data_as(ctypes.c_void_p), w, h, ch,
-                           prob.ctypes.data_as(ctypes.c_void_p), prob.shape[0], int(refine),
-                           alpha.ctypes.data_as(ctypes.c_void_p))
-        if rc != 0:
-            raise RuntimeError(f'edge_hook failed: {rc}')
-        return alpha.astype(np.float32) / 255
-
-    return run
-
 
 def edge_band(a, r=6):
     m = ((a > .02) & (a < .98)).astype(np.float64)
@@ -140,8 +117,7 @@ def main():
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--dump', help='directory for side-by-side crops (truth, bilinear, refined, image)')
     args = ap.parse_args()
-    (ROOT / 'scratch').mkdir(exist_ok=True)
-    run = load_hook()
+    lib = pass_hook.load()
     rows = []
     print(f'{"scene":16s} {"input":6s} {"bandMAE bil":>11s} {"ref":>6s} {"grad bil":>9s} {"ref":>6s} {"MAE bil":>8s} {"ref":>6s}')
     for kind in ('hair', 'fur', 'hard'):
@@ -150,7 +126,7 @@ def main():
             band = edge_band(a)
             for soft in (0, 1, 2):
                 p = np.ascontiguousarray(lowres(a, soft))
-                bil, ref = run(img, p, False), run(img, p, True)
+                bil, ref = pass_hook.upsample(lib, img, p, False), pass_hook.upsample(lib, img, p, True)
                 mb, mr = metrics(bil, a, band), metrics(ref, a, band)
                 rows.append((kind, bg, soft, mb, mr))
                 print(f'{kind + "/" + bg:16s} soft {soft} {mb[0]:11.2f} {mr[0]:6.2f} {mb[1]:9.2f} {mr[1]:6.2f} {mb[2]:8.3f} {mr[2]:6.3f}')

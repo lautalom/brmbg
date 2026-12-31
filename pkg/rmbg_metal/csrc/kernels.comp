@@ -983,6 +983,9 @@ void main() {
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant, scalar) uniform Push {
     uint64_t prob, mm, src, bg, out_rgba, out_alpha;
+#ifdef STRETCH_COMPOSITE_REFINE
+    uint64_t ab, gate;
+#endif
     uint prob_w, prob_h;
     uint dst_w, dst_h;
     uint src_ch;
@@ -990,7 +993,6 @@ layout(push_constant, scalar) uniform Push {
     uint bg_w, bg_h;
     uint write_rgba, write_alpha, stretch;
 #ifdef STRETCH_COMPOSITE_REFINE
-    uint64_t ab, gate;
     float max_px_inv;
 #endif
 } pc;
@@ -1303,17 +1305,14 @@ void main() {
 #ifdef APPLY_COMPOSITE
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant, scalar) uniform Push {
-    uint64_t alpha, src, bg, out_rgba;
+    uint64_t alpha, src, bg, out_rgba, level, near;
     uint prob_w, prob_h;
     uint dst_w, dst_h;
     uint src_ch;
     uint bg_mode, bg_rgb;
     uint bg_w, bg_h;
     uint write_rgba, write_alpha, stretch;
-    uint64_t level;
-    uint lw, lh;
-    uint64_t near;
-    uint nw, nh, near_px;
+    uint lw, lh, nw, nh, near_px;
 } pc;
 // Share of near-solid foreground around this pixel, from a coarse level of the pyramid.
 float decon_solid_near(vec2 p) {

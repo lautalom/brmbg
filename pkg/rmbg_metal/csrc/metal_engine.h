@@ -23,18 +23,6 @@ typedef struct RmbgMetalEngine RmbgMetalEngine;
 #define RMBG_BG_IMAGE_RGBA  2u
 #define RMBG_BG_BLUR_SOURCE 3u
 
-// Arguments the shaders could not handle: they index with 32 bits, sample the background
-// without a size check, and loop over the feather radius.
-static inline int rmbg_bad_composite_args(
-    uint32_t src_w, uint32_t src_h, uint32_t input_w, uint32_t bg_mode,
-    const uint8_t *bg_rgba, uint32_t bg_w, uint32_t bg_h, uint32_t feather_radius, const uint8_t *out_rgba
-) {
-    if ((uint64_t)src_w * src_h > UINT32_MAX / 4u || (uint64_t)src_h * input_w > UINT32_MAX) return 1;
-    if (feather_radius > 4096u || bg_mode > RMBG_BG_BLUR_SOURCE) return 1;
-    if (bg_mode != RMBG_BG_IMAGE_RGBA || !out_rgba) return 0;
-    return !bg_rgba || bg_w == 0u || bg_h == 0u || (uint64_t)bg_w * bg_h > UINT32_MAX / 4u;
-}
-
 int32_t rmbg_metal_smoke_test(uint8_t *out_buf, size_t out_cap, float *out_sum);
 
 int32_t rmbg_metal_open(

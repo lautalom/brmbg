@@ -3,7 +3,7 @@
 
 Composites textured foregrounds (hair, fur, strands, whiskers, hard and defocused edges, two
 colours meeting) over saturated backgrounds, then recovers the foreground colour with the real
-Vulkan kernels (bench/decontaminate_hook.c). The network is not involved. Each scene runs with
+GPU kernels (bench/pass_hook.c). The network is not involved. Each scene runs with
 the true alpha and with a "mask" alpha that is reduced to 1024x1024, blurred and enlarged, to
 imitate the model's soft edges.
 
@@ -15,17 +15,13 @@ the foreground colour, "composite" is the same weighted by alpha (what shows on 
 Needs numpy and pillow. Run ./tools/shaders.sh first.
 """
 import argparse
-import ctypes
-import pathlib
-import subprocess
-import tempfile
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+import pass_hook
 from edge_quality import lowres, matte, texture
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 COLOURS = {'brown': [110, 80, 55], 'blond': [225, 200, 150], 'dark': [35, 28, 25], 'white': [235, 232, 228],
            'green': [60, 170, 50], 'yellow': [215, 190, 40], 'blue': [60, 110, 220], 'sky': [170, 210, 245],
@@ -102,33 +98,13 @@ def previous(img, au):
     return out
 
 
-def load_hook():
-    out = pathlib.Path(tempfile.mkdtemp(prefix='decon_hook_', dir=ROOT / 'scratch')) / 'hook.so'
-    csrc = ROOT / 'pkg/rmbg_metal/csrc'
-    subprocess.run(['cc', '-O2', '-shared', '-fPIC', f'-I{csrc}', str(ROOT / 'bench/decontaminate_hook.c'),
-                    '-o', str(out), '-lm', '-ldl', '-lpthread'], check=True)
-    lib = ctypes.CDLL(str(out))
-
-    def run(img, au):
-        h, w = au.shape
-        rgba = np.empty((h, w, 4), np.uint8)
-        rc = lib.decontaminate_hook(img.ctypes.data_as(ctypes.c_void_p), au.ctypes.data_as(ctypes.c_void_p), w, h,
-                                    rgba.ctypes.data_as(ctypes.c_void_p))
-        if rc != 0:
-            raise RuntimeError(f'decontaminate_hook failed: {rc}')
-        return rgba[..., :3].astype(np.float32)
-
-    return run
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--width', type=int, default=1536)
     ap.add_argument('--height', type=int, default=1152)
     args = ap.parse_args()
-    (ROOT / 'scratch').mkdir(exist_ok=True)
-    run = load_hook()
-    methods = {'none': lambda img, au: img.astype(np.float32), 'previous': previous, 'new': run}
+    lib = pass_hook.load()
+    methods = {'none': lambda img, au: img.astype(np.float32), 'previous': previous, 'new': lambda img, au: pass_hook.decontaminate(lib, img, au)}
     rows = {'true': [], 'mask': []}
     print(f'{"scene":22s} {"alpha":5s} ' + ' '.join(f'{"colour " + m:>15s}' for m in methods)
           + ' ' + ' '.join(f'{"comp. " + m:>15s}' for m in methods))

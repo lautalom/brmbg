@@ -1,196 +1,10 @@
+// The Metal adapter behind engine_backend.h: device, buffers and command stream.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#include <fcntl.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/resource.h>
-#include <unistd.h>
-#include "metal_engine.h"
-
-#define RMBG_MAGIC "RMBGWT01"
-#define RMBG_VERSION 1u
-#define RMBG_PAGE_SIZE 16384u
-#define RMBG_TENSOR_ALIGN 64u
-
-#define OP_CONV2D 1u
-#define OP_MAXPOOL2D 2u
-#define OP_UPSAMPLE_BILINEAR 3u
-#define OP_CONCAT 4u
-#define OP_ADD 5u
-#define OP_SIGMOID 6u
-
-#define FLAG_FUSE_RELU (1u << 0)
-#define FLAG_ALIGN_CORNERS (1u << 1)
-#define FLAG_HALF_PIXEL (1u << 2)
-#define FLAG_OUTPUT_FP32 (1u << 3)
-#define FLAG_CONV_IN_4CH (1u << 4)
-#define FLAG_CONV_OUT_1CH (1u << 5)
-
-#pragma pack(push, 1)
-typedef struct {
-    char magic[8];
-    uint32_t version;
-    uint32_t arch_id;
-    uint32_t input_h;
-    uint32_t input_w;
-    float norm_mean[3];
-    float norm_std[3];
-    uint32_t tensor_count;
-    uint32_t op_count;
-    uint32_t num_slots;
-    uint32_t header_crc32;
-} RmbgHeader;
-
-typedef struct {
-    uint64_t max_bytes;
-    uint32_t max_c;
-    uint32_t flags;
-} RmbgSlotDesc;
-
-typedef struct {
-    char name[56];
-    uint16_t dtype;
-    uint16_t ndims;
-    uint32_t crc32;
-    uint32_t dims[4];
-    uint64_t offset;
-    uint64_t nbytes;
-} RmbgTensorDesc;
-
-typedef struct {
-    uint16_t op_type;
-    uint16_t flags;
-    int16_t in0_slot;
-    int16_t in1_slot;
-    int16_t out_slot;
-    int16_t reserved;
-    int32_t w_tensor;
-    int32_t b_tensor;
-    uint16_t kh, kw, sh, sw, ph, pw, dh, dw;
-    uint16_t h_in, w_in, c_in;
-    uint16_t h_out, w_out, c_out;
-    uint16_t in1_c;
-    uint16_t pad_bottom, pad_right, groups;
-    uint8_t reserved2[8];
-} RmbgOpDesc;
-#pragma pack(pop)
-
-_Static_assert(sizeof(RmbgHeader) == 64, "header size");
-_Static_assert(sizeof(RmbgSlotDesc) == 16, "slot size");
-_Static_assert(sizeof(RmbgTensorDesc) == 96, "tensor size");
-_Static_assert(sizeof(RmbgOpDesc) == 64, "op size");
-
-// Params structs mirrored in MSL
-typedef struct {
-    uint32_t src_w, src_h, src_ch;
-    uint32_t dst_w, dst_h;
-    float mean[3];
-    float std[3];
-    float max_px_inv;
-} PreprocessParams;
-
-typedef struct {
-    uint32_t w, h, src_ch, radius;
-} BlurParams;
-
-typedef struct {
-    uint32_t h_in, w_in, c_in;
-    uint32_t h_out, w_out, c_out;
-    uint32_t kh, kw, sh, sw, ph, pw, dh, dw;
-    uint32_t n_pad, fuse_relu;
-} ConvParams;
-
-typedef struct {
-    uint32_t h_in, w_in, c_in;
-    uint32_t h_out, w_out;
-    uint32_t c_in1;
-    uint32_t mode_flags;
-} ElemParams;
-
-typedef struct {
-    uint32_t prob_w, prob_h;
-    uint32_t dst_w, dst_h;
-    uint32_t src_ch;
-    uint32_t bg_mode;
-    uint32_t bg_rgb;
-    uint32_t bg_w, bg_h;
-    uint32_t write_rgba;
-    uint32_t write_alpha;
-    uint32_t stretch;
-} CompositeParams;
-
-typedef struct {
-    uint32_t prob_w, prob_h;
-    uint32_t src_w, src_h, src_ch;
-    uint32_t stretch;
-    float max_px_inv;
-} RefineDownParams;
-
-typedef struct {
-    uint32_t w, h;
-} RefineGridParams;
-
-typedef struct {
-    uint32_t w, h, radius;
-} FeatherParams;
-
-typedef struct {
-    uint32_t w, h, src_ch, lw, lh;
-} DeconSeedParams;
-
-typedef struct {
-    uint32_t in_w, in_h, out_w, out_h;
-} DeconStepParams;
-
-typedef struct {
-    uint32_t lw, lh, nw, nh, near_px;
-} DeconApplyParams;
-
-typedef struct {
-    uint32_t src_w, src_h, src_ch, qw, qh;
-} LumaParams;
-
-typedef struct {
-    uint32_t qw, qh, bw, bh;
-} MotionParams;
-
-typedef struct {
-    uint32_t src_w, src_h, src_ch, bw, bh, has_prev;
-} ComposeParams;
-
-typedef struct {
-    uint32_t count;
-} StatsParams;
-
-typedef struct {
-    uint32_t src_w, src_h, src_ch;
-    uint32_t bg_mode, bg_rgb, bg_w, bg_h, write_rgba, write_alpha, bw, bh;
-} WarpParams;
-
-typedef struct {
-    uint32_t src_w, src_h, src_ch, bw, bh;
-    float cut;
-} SmoothParams;
-
-static uint32_t rmbg_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc ^= (uint32_t)data[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = -(crc & 1u);
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
-    }
-    return ~crc;
-}
-
-static uint64_t align_up_u64(uint64_t x, uint64_t a) {
-    return (x + a - 1) & ~(a - 1);
-}
+#include "engine_backend.h"
 
 static const char *kMetalSource =
 "#include <metal_stdlib>\n"
@@ -229,6 +43,8 @@ static const char *kMetalSource =
 "    uint write_alpha;\n"
 "    uint stretch;\n"
 "};\n"
+"\n"
+"struct CompositeRefineParams { CompositeParams base; float max_px_inv; };\n"
 "\n"
 "struct RefineDownParams {\n"
 "    uint prob_w, prob_h;\n"
@@ -1071,11 +887,12 @@ static const char *kMetalSource =
 "    device const uchar *bg [[buffer(3)]],\n"
 "    device uchar *out_rgba [[buffer(4)]],\n"
 "    device uchar *out_alpha [[buffer(5)]],\n"
-"    constant CompositeParams &p [[buffer(6)]],\n"
-"    device const float4 *ab_low [[buffer(7)]],\n"
-"    device const float2 *q [[buffer(8)]],\n"
-"    constant float &max_px_inv [[buffer(9)]],\n"
+"    device const float4 *ab_low [[buffer(6)]],\n"
+"    device const float2 *q [[buffer(7)]],\n"
+"    constant CompositeRefineParams &args [[buffer(8)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
+"    constant CompositeParams &p = args.base;\n"
+"    float max_px_inv = args.max_px_inv;\n"
 "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
 "    float mi = ordered_to_float(mm[0]);\n"
 "    float ma = ordered_to_float(mm[1]);\n"
@@ -1188,6 +1005,7 @@ static const char *kMetalSource =
 "struct DeconSeedParams { uint w, h, src_ch, lw, lh; };\n"
 "struct DeconStepParams { uint in_w, in_h, out_w, out_h; };\n"
 "struct DeconApplyParams { uint lw, lh, nw, nh, near_px; };\n"
+"struct ApplyParams { CompositeParams base; DeconApplyParams decon; };\n"
 "\n"
 "inline void decon_sample(device const float4 *c, uint w, uint h, float2 p, thread float3 &f, thread float3 &b) {\n"
 "    p = clamp(p, float2(0.0f), float2(float(w - 1u), float(h - 1u)));\n"
@@ -1283,11 +1101,12 @@ static const char *kMetalSource =
 "    device const uchar *src [[buffer(1)]],\n"
 "    device const uchar *bg [[buffer(2)]],\n"
 "    device uchar *out_rgba [[buffer(3)]],\n"
-"    constant CompositeParams &p [[buffer(4)]],\n"
-"    constant DeconApplyParams &d [[buffer(5)]],\n"
-"    device const float4 *level [[buffer(6)]],\n"
-"    device const float4 *near_level [[buffer(7)]],\n"
+"    device const float4 *level [[buffer(4)]],\n"
+"    device const float4 *near_level [[buffer(5)]],\n"
+"    constant ApplyParams &args [[buffer(6)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
+"    constant CompositeParams &p = args.base;\n"
+"    constant DeconApplyParams &d = args.decon;\n"
 "    if (gid.x >= p.dst_w || gid.y >= p.dst_h) return;\n"
 "    uint idx = gid.y * p.dst_w + gid.x;\n"
 "    uchar au = alpha[idx];\n"
@@ -1743,1342 +1562,221 @@ static const char *kMetalSource =
 "    A[idx] = t_round_u8(mix(a, pa, keep));\n"
 "}\n";
 
-struct RmbgMetalEngine {
-    int fd;
-    void *mapped_ptr;
-    size_t mapped_len;
+typedef struct {
+    const char *name;
+    uint32_t group[3];  // threads per threadgroup
+    // The part of the output one threadgroup covers, for kernels that need whole threadgroups.
+    // 0: one thread per output element, with smaller threadgroups at the edges.
+    uint32_t tile[3];
+} KernelSpec;
 
-    RmbgHeader header;
-    RmbgSlotDesc *slots;
-    RmbgTensorDesc *tensors;
-    RmbgOpDesc *ops;
-    uint64_t arena_bytes;
-    int32_t final_slot;
-
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
-    id<MTLLibrary> library;
-    id<MTLBuffer> weights_buf;
-    NSMutableArray<id<MTLBuffer>> *slot_bufs;
-
-    // Staging / utility buffers
-    id<MTLBuffer> minmax_buf;
-    id<MTLBuffer> stats_buf;
-    id<MTLBuffer> src_buf;
-    size_t src_cap;
-    id<MTLBuffer> bg_buf;
-    size_t bg_cap;
-    id<MTLBuffer> out_rgba_buf;
-    size_t out_rgba_cap;
-    id<MTLBuffer> out_alpha_buf;
-    size_t out_alpha_cap;
-    id<MTLBuffer> tmp_alpha_buf;
-    size_t tmp_alpha_cap;
-    id<MTLBuffer> lanczos_tmp_buf;
-    size_t lanczos_tmp_cap;
-    id<MTLBuffer> blur_tmp_buf;
-    size_t blur_tmp_cap;
-    id<MTLBuffer> blur_dst_buf;
-    size_t blur_dst_cap;
-    id<MTLBuffer> refine_buf;
-    size_t refine_cap;
-    id<MTLBuffer> decon_buf;
-    size_t decon_cap;
-
-    // Temporal keyframe cache
-    id<MTLBuffer> q_cur_buf, q_prev_buf, motion_buf, field_cur_buf, field_prev_buf;
-    id<MTLBuffer> prev_src_buf, prev_alpha_buf;
-    size_t q_cur_cap, q_prev_cap, motion_cap, field_cur_cap, field_prev_cap;
-    size_t prev_src_cap, prev_alpha_cap;
-    uint32_t t_w, t_h, t_ch;
-    int has_q_prev, has_field, has_smooth_prev, diff_ready;
-    float smooth_cut;
-    id<MTLBuffer> key_src_buf;
-    size_t key_src_cap;
-    id<MTLBuffer> key_alpha_buf;
-    size_t key_alpha_cap;
-    uint32_t key_w, key_h, key_ch;
-    int has_keyframe;
-
-    // Pipelines
-    id<MTLComputePipelineState> pso_lanczos_h;
-    id<MTLComputePipelineState> pso_lanczos_v;
-    id<MTLComputePipelineState> pso_conv_in;
-    id<MTLComputePipelineState> pso_conv_sg;
-    id<MTLComputePipelineState> pso_conv_halo_n64;
-    id<MTLComputePipelineState> pso_blur_h;
-    id<MTLComputePipelineState> pso_blur_v;
-    id<MTLComputePipelineState> pso_conv_out1;
-    id<MTLComputePipelineState> pso_maxpool;
-    id<MTLComputePipelineState> pso_upsample_v4;
-    id<MTLComputePipelineState> pso_upsample_s;
-    id<MTLComputePipelineState> pso_concat;
-    id<MTLComputePipelineState> pso_add;
-    id<MTLComputePipelineState> pso_reset_mm;
-    id<MTLComputePipelineState> pso_sigmoid_mm;
-    id<MTLComputePipelineState> pso_composite;
-    id<MTLComputePipelineState> pso_feather_h;
-    id<MTLComputePipelineState> pso_feather_v;
-    id<MTLComputePipelineState> pso_apply_comp;
-    id<MTLComputePipelineState> pso_luma, pso_motion, pso_compose, pso_stats, pso_warp, pso_smooth;
-    id<MTLComputePipelineState> pso_refine_down;
-    id<MTLComputePipelineState> pso_refine_color;
-    id<MTLComputePipelineState> pso_refine_fit;
-    id<MTLComputePipelineState> pso_refine_mean;
-    id<MTLComputePipelineState> pso_composite_refine;
-    id<MTLComputePipelineState> pso_decon_seed, pso_decon_reduce, pso_decon_fill;
-
-    char last_err[512];
+static const KernelSpec KERNELS[RMBG_K_COUNT] = {
+    [RMBG_K_FP16_ADD_ONE] = { "fp16_add_one", { 1, 1, 1 }, { 0 } },
+    [RMBG_K_LANCZOS_H] = { "preprocess_lanczos_h", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_LANCZOS_V] = { "preprocess_lanczos_v", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_CONV_IN] = { "conv2d_in_3ch_fp16", { 16, 4, 4 }, { 0 } },
+    [RMBG_K_CONV_OUT1] = { "conv2d_out_1ch_fp16", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_CONV_HALO_N64] = { "conv2d_halo_direct_n64_fp32", { 128, 1, 1 }, { 64, 8, 4 } },
+    [RMBG_K_CONV_TILED] = { "conv2d_simdgroup_fp16", { 128, 1, 1 }, { 32, 32, 1 } },
+    [RMBG_K_MAXPOOL] = { "maxpool2d_2x2_fp16", { 16, 4, 4 }, { 0 } },
+    [RMBG_K_UPSAMPLE_V4] = { "upsample_bilinear_fp16_vec4", { 16, 4, 4 }, { 0 } },
+    [RMBG_K_UPSAMPLE_S] = { "upsample_bilinear_fp16_scalar", { 1, 16, 16 }, { 0 } },
+    [RMBG_K_CONCAT] = { "concat_channels_fp16", { 32, 8, 1 }, { 0 } },
+    [RMBG_K_ADD] = { "add_fp16", { 256, 1, 1 }, { 0 } },
+    [RMBG_K_RESET_MM] = { "reset_minmax", { 1, 1, 1 }, { 0 } },
+    [RMBG_K_SIGMOID_MM] = { "sigmoid_and_minmax", { 256, 1, 1 }, { 256, 1, 1 } },
+    [RMBG_K_COMPOSITE] = { "stretch_and_composite_rgba", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_COMPOSITE_REFINE] = { "stretch_and_composite_refine_rgba", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_BLUR_H] = { "bg_blur_h_rgba", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_BLUR_V] = { "bg_blur_v_rgba", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_FEATHER_H] = { "feather_alpha_h_u8", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_FEATHER_V] = { "feather_alpha_v_u8", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_APPLY_COMPOSITE] = { "apply_alpha_composite_rgba", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_LUMA] = { "temporal_luma", { 16, 16, 1 }, { 16, 16, 1 } },
+    [RMBG_K_MOTION] = { "temporal_motion", { 64, 1, 1 }, { 1, 1, 1 } },
+    [RMBG_K_COMPOSE] = { "temporal_compose", { 8, 8, 1 }, { 8, 8, 1 } },
+    [RMBG_K_STATS] = { "temporal_stats", { 1, 1, 1 }, { 1, 1, 1 } },
+    [RMBG_K_WARP] = { "temporal_warp", { 16, 16, 1 }, { 16, 16, 1 } },
+    [RMBG_K_SMOOTH] = { "temporal_smooth", { 16, 16, 1 }, { 16, 16, 1 } },
+    [RMBG_K_REFINE_DOWN] = { "refine_down", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_REFINE_COLOR] = { "refine_color", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_REFINE_FIT] = { "refine_fit", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_REFINE_MEAN] = { "refine_mean", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_DECON_SEED] = { "decon_seed", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_DECON_REDUCE] = { "decon_reduce", { 16, 16, 1 }, { 0 } },
+    [RMBG_K_DECON_FILL] = { "decon_fill", { 16, 16, 1 }, { 0 } },
 };
 
-static void set_err(char *buf, size_t cap, const char *msg) {
-    if (!buf || cap == 0 || !msg) return;
-    size_t n = strlen(msg);
-    if (n >= cap) n = cap - 1;
-    memcpy(buf, msg, n);
-    buf[n] = 0;
+struct RmbgGpu {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLComputePipelineState> pipelines[RMBG_K_COUNT];
+    id<MTLBuffer> bufs[RMBG_MAX_BUFS];
+    char name[256];
+
+    // The frame being recorded. At most one of the two encoders is open.
+    id<MTLCommandBuffer> commands;
+    id<MTLComputeCommandEncoder> compute;
+    id<MTLBlitCommandEncoder> blit;
+};
+
+static void set_err(char *buf, size_t cap, NSString *msg) {
+    if (buf && cap > 0) snprintf(buf, cap, "%s", msg ? [msg UTF8String] : "unknown error");
 }
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, char *err_out, size_t err_cap) {
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
-    if (!fn) {
-        snprintf(err_out, err_cap, "missing Metal function: %s", [name UTF8String]);
-        return nil;
-    }
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        snprintf(err_out, err_cap, "pipeline %s failed: %s", [name UTF8String],
-                 err ? [[err localizedDescription] UTF8String] : "unknown");
-        return nil;
-    }
-    return pso;
+// Stops recording. Safe at any point, so closing an engine mid-frame leaves no open encoder.
+static void end_encoding(RmbgGpu *g) {
+    if (g->compute) [g->compute endEncoding];
+    if (g->blit) [g->blit endEncoding];
+    g->compute = nil;
+    g->blit = nil;
 }
 
-static id<MTLBuffer> ensure_shared_buf(id<MTLDevice> dev, id<MTLBuffer> __strong *slot, size_t *cap, size_t need) {
-    if (need == 0) need = 16;
-    if (*slot && *cap >= need) return *slot;
-    size_t alloc = align_up_u64(need, 4096);
-    id<MTLBuffer> nb = [dev newBufferWithLength:alloc options:MTLResourceStorageModeShared];
-    if (!nb) return nil;
-    *slot = nb;
-    *cap = alloc;
-    return nb;
-}
-
-static id<MTLBuffer> ensure_private_buf(id<MTLDevice> dev, id<MTLBuffer> __strong *slot, size_t *cap, size_t need) {
-    if (need == 0) need = 16;
-    if (*slot && *cap >= need) return *slot;
-    size_t alloc = align_up_u64(need, 4096);
-    id<MTLBuffer> nb = [dev newBufferWithLength:alloc options:MTLResourceStorageModePrivate];
-    if (!nb) return nil;
-    *slot = nb;
-    *cap = alloc;
-    return nb;
-}
-
-int32_t rmbg_metal_smoke_test(uint8_t *out_buf, size_t out_cap, float *out_sum) {
+void rmbg_gpu_close(RmbgGpu *g) {
+    if (!g) return;
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) return -1;
-        const char *name = [[device name] UTF8String];
-        if (!name) name = "unknown";
-        if (out_buf && out_cap > 0) {
-            size_t n = strlen(name);
-            if (n >= out_cap) n = out_cap - 1;
-            memcpy(out_buf, name, n);
-            out_buf[n] = 0;
-        }
-        NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kMetalSource];
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:[[MTLCompileOptions alloc] init] error:&err];
-        if (!lib) return -2;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"fp16_add_one"];
-        if (!fn) return -3;
-        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) return -4;
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (!queue) return -5;
-        _Float16 va = (_Float16)1.5f, vb = (_Float16)2.25f, vc = (_Float16)0.0f;
-        id<MTLBuffer> ba = [device newBufferWithBytes:&va length:2 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb = [device newBufferWithBytes:&vb length:2 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bc = [device newBufferWithBytes:&vc length:2 options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:ba offset:0 atIndex:0];
-        [enc setBuffer:bb offset:0 atIndex:1];
-        [enc setBuffer:bc offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -7;
-        if (out_sum) *out_sum = (float)(*((const _Float16 *)[bc contents]));
-        return 0;
+        end_encoding(g);
+        // ARC does not see through free(), so every reference is dropped by hand.
+        g->commands = nil;
+        for (int i = 0; i < RMBG_MAX_BUFS; i++) g->bufs[i] = nil;
+        for (int i = 0; i < RMBG_K_COUNT; i++) g->pipelines[i] = nil;
+        g->queue = nil;
+        g->device = nil;
     }
+    free(g);
 }
 
-int32_t rmbg_metal_open(
-    const uint8_t *weights_path_utf8,
-    size_t path_len,
-    uint64_t *out_handle,
-    uint8_t *err_buf,
-    size_t err_cap
-) {
-    @autoreleasepool {
-        if (!weights_path_utf8 || !out_handle) {
-            set_err((char *)err_buf, err_cap, "null argument");
-            return -1;
-        }
-        *out_handle = 0;
-        char *path = (char *)malloc(path_len + 1);
-        if (!path) {
-            set_err((char *)err_buf, err_cap, "oom path");
-            return -2;
-        }
-        memcpy(path, weights_path_utf8, path_len);
-        path[path_len] = 0;
-
-        int fd = open(path, O_RDONLY);
-        free(path);
-        if (fd < 0) {
-            set_err((char *)err_buf, err_cap, "failed to open weights file");
-            return -3;
-        }
-        struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size < 68) {
-            close(fd);
-            set_err((char *)err_buf, err_cap, "weights file too small or fstat failed");
-            return -4;
-        }
-        size_t flen = (size_t)st.st_size;
-        long page_sz = sysconf(_SC_PAGESIZE);
-        if (page_sz <= 0) page_sz = RMBG_PAGE_SIZE;
-        if ((flen % (size_t)page_sz) != 0) {
-            close(fd);
-            set_err((char *)err_buf, err_cap, "weights file length not page-aligned");
-            return -5;
-        }
-        void *map = mmap(NULL, flen, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map == MAP_FAILED) {
-            close(fd);
-            set_err((char *)err_buf, err_cap, "mmap failed");
-            return -6;
-        }
-
-        const uint8_t *base = (const uint8_t *)map;
-        RmbgHeader hdr;
-        memcpy(&hdr, base, sizeof(hdr));
-        if (memcmp(hdr.magic, RMBG_MAGIC, 8) != 0 || hdr.version != RMBG_VERSION) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "bad .rmbg magic or version");
-            return -7;
-        }
-        if (rmbg_crc32(base, 60) != hdr.header_crc32) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "bad header CRC32");
-            return -8;
-        }
-        uint64_t tables_end = 64ull + (uint64_t)hdr.num_slots * 16ull
-            + (uint64_t)hdr.tensor_count * 96ull + (uint64_t)hdr.op_count * 64ull;
-        if (tables_end + 4ull > flen) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "truncated metadata tables");
-            return -9;
-        }
-        uint32_t stored_tcrc = 0;
-        memcpy(&stored_tcrc, base + tables_end, 4);
-        if (rmbg_crc32(base + 64, (size_t)(tables_end - 64)) != stored_tcrc) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "bad tables CRC32");
-            return -10;
-        }
-        uint64_t data_start = align_up_u64(tables_end + 4ull, RMBG_PAGE_SIZE);
-        if (data_start > flen || hdr.op_count == 0 || hdr.num_slots == 0) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "invalid data_start or empty graph");
-            return -11;
-        }
-
-        const RmbgSlotDesc *slots_p = (const RmbgSlotDesc *)(base + 64);
-        const RmbgTensorDesc *tensors_p = (const RmbgTensorDesc *)(base + 64 + (size_t)hdr.num_slots * 16);
-        const RmbgOpDesc *ops_p = (const RmbgOpDesc *)(base + 64 + (size_t)hdr.num_slots * 16 + (size_t)hdr.tensor_count * 96);
-
-        for (uint32_t i = 0; i < hdr.tensor_count; i++) {
-            uint64_t off = tensors_p[i].offset;
-            uint64_t nb = tensors_p[i].nbytes;
-            if (off < data_start || (off % RMBG_TENSOR_ALIGN) != 0 || off + nb > flen) {
-                munmap(map, flen); close(fd);
-                set_err((char *)err_buf, err_cap, "tensor offset out of bounds or unaligned");
-                return -12;
-            }
-        }
-
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "no Metal device");
-            return -13;
-        }
-        id<MTLBuffer> wbuf = [dev newBufferWithBytesNoCopy:map length:flen options:MTLResourceStorageModeShared deallocator:nil];
-        if (!wbuf) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "newBufferWithBytesNoCopy failed");
-            return -14;
-        }
-
-        NSError *err = nil;
-        NSString *src = [NSString stringWithUTF8String:kMetalSource];
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) {
-            set_err((char *)err_buf, err_cap, err ? [[err localizedDescription] UTF8String] : "MSL compile failed");
-            munmap(map, flen); close(fd);
-            return -15;
-        }
-
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)calloc(1, sizeof(RmbgMetalEngine));
-        if (!eng) {
-            munmap(map, flen); close(fd);
-            set_err((char *)err_buf, err_cap, "oom engine");
-            return -16;
-        }
-        eng->fd = fd;
-        eng->mapped_ptr = map;
-        eng->mapped_len = flen;
-        eng->header = hdr;
-        eng->slots = (RmbgSlotDesc *)malloc((size_t)hdr.num_slots * sizeof(RmbgSlotDesc));
-        eng->tensors = (RmbgTensorDesc *)malloc((size_t)hdr.tensor_count * sizeof(RmbgTensorDesc));
-        eng->ops = (RmbgOpDesc *)malloc((size_t)hdr.op_count * sizeof(RmbgOpDesc));
-        memcpy(eng->slots, slots_p, (size_t)hdr.num_slots * sizeof(RmbgSlotDesc));
-        memcpy(eng->tensors, tensors_p, (size_t)hdr.tensor_count * sizeof(RmbgTensorDesc));
-        memcpy(eng->ops, ops_p, (size_t)hdr.op_count * sizeof(RmbgOpDesc));
-        eng->final_slot = eng->ops[hdr.op_count - 1].out_slot;
-        eng->device = dev;
-        eng->queue = [dev newCommandQueue];
-        eng->library = lib;
-        eng->weights_buf = wbuf;
-        eng->slot_bufs = [[NSMutableArray alloc] initWithCapacity:hdr.num_slots];
-
-        uint64_t arena = 0;
-        for (uint32_t i = 0; i < hdr.num_slots; i++) {
-            uint64_t sz = align_up_u64(eng->slots[i].max_bytes, 64);
-            id<MTLBuffer> sb = [dev newBufferWithLength:(NSUInteger)sz options:MTLResourceStorageModePrivate];
-            if (!sb) {
-                rmbg_metal_close((uint64_t)(uintptr_t)eng);
-                set_err((char *)err_buf, err_cap, "slot buffer alloc failed");
-                return -17;
-            }
-            [eng->slot_bufs addObject:sb];
-            arena += sz;
-        }
-        eng->arena_bytes = arena;
-        eng->minmax_buf = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
-        eng->stats_buf = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-
-        char perr[256] = {0};
-        eng->pso_lanczos_h = make_pso(dev, lib, @"preprocess_lanczos_h", perr, sizeof(perr));
-        if (!eng->pso_lanczos_h) goto pso_fail;
-        eng->pso_lanczos_v = make_pso(dev, lib, @"preprocess_lanczos_v", perr, sizeof(perr));
-        if (!eng->pso_lanczos_v) goto pso_fail;
-        eng->pso_conv_halo_n64 = make_pso(dev, lib, @"conv2d_halo_direct_n64_fp32", perr, sizeof(perr));
-        if (!eng->pso_conv_halo_n64) goto pso_fail;
-        eng->pso_blur_h = make_pso(dev, lib, @"bg_blur_h_rgba", perr, sizeof(perr));
-        if (!eng->pso_blur_h) goto pso_fail;
-        eng->pso_blur_v = make_pso(dev, lib, @"bg_blur_v_rgba", perr, sizeof(perr));
-        if (!eng->pso_blur_v) goto pso_fail;
-        eng->pso_conv_in = make_pso(dev, lib, @"conv2d_in_3ch_fp16", perr, sizeof(perr));
-        if (!eng->pso_conv_in) goto pso_fail;
-        eng->pso_conv_sg = make_pso(dev, lib, @"conv2d_simdgroup_fp16", perr, sizeof(perr));
-        if (!eng->pso_conv_sg) goto pso_fail;
-        eng->pso_conv_out1 = make_pso(dev, lib, @"conv2d_out_1ch_fp16", perr, sizeof(perr));
-        if (!eng->pso_conv_out1) goto pso_fail;
-        eng->pso_maxpool = make_pso(dev, lib, @"maxpool2d_2x2_fp16", perr, sizeof(perr));
-        if (!eng->pso_maxpool) goto pso_fail;
-        eng->pso_upsample_v4 = make_pso(dev, lib, @"upsample_bilinear_fp16_vec4", perr, sizeof(perr));
-        if (!eng->pso_upsample_v4) goto pso_fail;
-        eng->pso_upsample_s = make_pso(dev, lib, @"upsample_bilinear_fp16_scalar", perr, sizeof(perr));
-        if (!eng->pso_upsample_s) goto pso_fail;
-        eng->pso_concat = make_pso(dev, lib, @"concat_channels_fp16", perr, sizeof(perr));
-        if (!eng->pso_concat) goto pso_fail;
-        eng->pso_add = make_pso(dev, lib, @"add_fp16", perr, sizeof(perr));
-        if (!eng->pso_add) goto pso_fail;
-        eng->pso_reset_mm = make_pso(dev, lib, @"reset_minmax", perr, sizeof(perr));
-        if (!eng->pso_reset_mm) goto pso_fail;
-        eng->pso_sigmoid_mm = make_pso(dev, lib, @"sigmoid_and_minmax", perr, sizeof(perr));
-        if (!eng->pso_sigmoid_mm) goto pso_fail;
-        eng->pso_composite = make_pso(dev, lib, @"stretch_and_composite_rgba", perr, sizeof(perr));
-        if (!eng->pso_composite) goto pso_fail;
-        eng->pso_feather_h = make_pso(dev, lib, @"feather_alpha_h_u8", perr, sizeof(perr));
-        if (!eng->pso_feather_h) goto pso_fail;
-        eng->pso_feather_v = make_pso(dev, lib, @"feather_alpha_v_u8", perr, sizeof(perr));
-        if (!eng->pso_feather_v) goto pso_fail;
-        eng->pso_apply_comp = make_pso(dev, lib, @"apply_alpha_composite_rgba", perr, sizeof(perr));
-        if (!eng->pso_apply_comp) goto pso_fail;
-        eng->pso_luma = make_pso(dev, lib, @"temporal_luma", perr, sizeof(perr));
-        if (!eng->pso_luma) goto pso_fail;
-        eng->pso_motion = make_pso(dev, lib, @"temporal_motion", perr, sizeof(perr));
-        if (!eng->pso_motion) goto pso_fail;
-        eng->pso_compose = make_pso(dev, lib, @"temporal_compose", perr, sizeof(perr));
-        if (!eng->pso_compose) goto pso_fail;
-        eng->pso_stats = make_pso(dev, lib, @"temporal_stats", perr, sizeof(perr));
-        if (!eng->pso_stats) goto pso_fail;
-        eng->pso_warp = make_pso(dev, lib, @"temporal_warp", perr, sizeof(perr));
-        if (!eng->pso_warp) goto pso_fail;
-        eng->pso_smooth = make_pso(dev, lib, @"temporal_smooth", perr, sizeof(perr));
-        if (!eng->pso_smooth) goto pso_fail;
-        eng->pso_refine_down = make_pso(dev, lib, @"refine_down", perr, sizeof(perr));
-        if (!eng->pso_refine_down) goto pso_fail;
-        eng->pso_refine_color = make_pso(dev, lib, @"refine_color", perr, sizeof(perr));
-        if (!eng->pso_refine_color) goto pso_fail;
-        eng->pso_refine_fit = make_pso(dev, lib, @"refine_fit", perr, sizeof(perr));
-        if (!eng->pso_refine_fit) goto pso_fail;
-        eng->pso_refine_mean = make_pso(dev, lib, @"refine_mean", perr, sizeof(perr));
-        if (!eng->pso_refine_mean) goto pso_fail;
-        eng->pso_composite_refine = make_pso(dev, lib, @"stretch_and_composite_refine_rgba", perr, sizeof(perr));
-        if (!eng->pso_composite_refine) goto pso_fail;
-        eng->pso_decon_seed = make_pso(dev, lib, @"decon_seed", perr, sizeof(perr));
-        if (!eng->pso_decon_seed) goto pso_fail;
-        eng->pso_decon_reduce = make_pso(dev, lib, @"decon_reduce", perr, sizeof(perr));
-        if (!eng->pso_decon_reduce) goto pso_fail;
-        eng->pso_decon_fill = make_pso(dev, lib, @"decon_fill", perr, sizeof(perr));
-        if (!eng->pso_decon_fill) goto pso_fail;
-
-        *out_handle = (uint64_t)(uintptr_t)eng;
-        return 0;
-
-    pso_fail:
-        set_err((char *)err_buf, err_cap, perr);
-        rmbg_metal_close((uint64_t)(uintptr_t)eng);
-        return -18;
-    }
-}
-
-void rmbg_metal_close(uint64_t handle) {
-    if (!handle) return;
-    @autoreleasepool {
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-        eng->slot_bufs = nil;
-        eng->weights_buf = nil;
-        eng->library = nil;
-        eng->queue = nil;
-        eng->device = nil;
-        eng->minmax_buf = nil;
-        eng->stats_buf = nil;
-        eng->src_buf = nil;
-        eng->bg_buf = nil;
-        eng->out_rgba_buf = nil;
-        eng->out_alpha_buf = nil;
-        eng->tmp_alpha_buf = nil;
-        eng->lanczos_tmp_buf = nil;
-        eng->blur_tmp_buf = nil;
-        eng->blur_dst_buf = nil;
-        eng->q_cur_buf = nil;
-        eng->q_prev_buf = nil;
-        eng->motion_buf = nil;
-        eng->field_cur_buf = nil;
-        eng->field_prev_buf = nil;
-        eng->prev_src_buf = nil;
-        eng->prev_alpha_buf = nil;
-        eng->refine_buf = nil;
-        eng->decon_buf = nil;
-        eng->key_src_buf = nil;
-        eng->key_alpha_buf = nil;
-        eng->pso_lanczos_h = nil;
-        eng->pso_lanczos_v = nil;
-        eng->pso_conv_in = nil;
-        eng->pso_conv_sg = nil;
-        eng->pso_conv_halo_n64 = nil;
-        eng->pso_blur_h = nil;
-        eng->pso_blur_v = nil;
-        eng->pso_conv_out1 = nil;
-        eng->pso_maxpool = nil;
-        eng->pso_upsample_v4 = nil;
-        eng->pso_upsample_s = nil;
-        eng->pso_concat = nil;
-        eng->pso_add = nil;
-        eng->pso_reset_mm = nil;
-        eng->pso_sigmoid_mm = nil;
-        eng->pso_composite = nil;
-        eng->pso_feather_h = nil;
-        eng->pso_feather_v = nil;
-        eng->pso_apply_comp = nil;
-        eng->pso_luma = nil;
-        eng->pso_motion = nil;
-        eng->pso_compose = nil;
-        eng->pso_stats = nil;
-        eng->pso_warp = nil;
-        eng->pso_smooth = nil;
-        eng->pso_refine_down = nil;
-        eng->pso_refine_color = nil;
-        eng->pso_refine_fit = nil;
-        eng->pso_refine_mean = nil;
-        eng->pso_composite_refine = nil;
-        eng->pso_decon_seed = nil;
-        eng->pso_decon_reduce = nil;
-        eng->pso_decon_fill = nil;
-        free(eng->slots);
-        free(eng->tensors);
-        free(eng->ops);
-        if (eng->mapped_ptr && eng->mapped_len > 0) {
-            munmap(eng->mapped_ptr, eng->mapped_len);
-        }
-        if (eng->fd >= 0) close(eng->fd);
-        free(eng);
-    }
-}
-
-int32_t rmbg_metal_device_name(uint64_t handle, uint8_t *out_buf, size_t out_cap) {
-    if (!handle || !out_buf || out_cap == 0) return -1;
-    @autoreleasepool {
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-        const char *n = [[eng->device name] UTF8String];
-        if (!n) n = "unknown";
-        size_t len = strlen(n);
-        if (len >= out_cap) len = out_cap - 1;
-        memcpy(out_buf, n, len);
-        out_buf[len] = 0;
-        return (int32_t)len;
-    }
-}
-
-int32_t rmbg_metal_info(uint64_t handle, uint32_t *out_meta5, uint64_t *out_bytes2) {
-    if (!handle) return -1;
-    RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-    if (out_meta5) {
-        out_meta5[0] = eng->header.input_w;
-        out_meta5[1] = eng->header.input_h;
-        out_meta5[2] = eng->header.op_count;
-        out_meta5[3] = eng->header.tensor_count;
-        out_meta5[4] = eng->header.num_slots;
-    }
-    if (out_bytes2) {
-        out_bytes2[0] = (uint64_t)eng->mapped_len;
-        out_bytes2[1] = eng->arena_bytes;
-    }
-    return 0;
-}
-
-int32_t rmbg_metal_last_error(uint64_t handle, uint8_t *out_buf, size_t out_cap) {
-    if (!handle || !out_buf || out_cap == 0) return 0;
-    RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-    size_t len = strlen(eng->last_err);
-    if (len >= out_cap) len = out_cap - 1;
-    memcpy(out_buf, eng->last_err, len);
-    out_buf[len] = 0;
-    return (int32_t)len;
-}
-
-static uint32_t quarter(uint32_t v) { return v >= 4u ? v / 4u : 1u; }
-static uint32_t blocks(uint32_t v) { return (v + 15u) / 16u; }
-
-// The decontamination pyramid: level 0 is a quarter of the frame, each next one half of that,
-// down to 1x1, at 32 bytes per texel. decon_buf holds them back to back.
-#define DECON_MAX_LEVELS 32
-typedef struct {
-    int count;
-    uint32_t w[DECON_MAX_LEVELS], h[DECON_MAX_LEVELS];
-    uint64_t off[DECON_MAX_LEVELS], bytes;
-} DeconLevels;
-
-static DeconLevels decon_levels(uint32_t src_w, uint32_t src_h) {
-    DeconLevels l = {0};
-    uint32_t w = (src_w + 3u) / 4u, h = (src_h + 3u) / 4u;
-    for (;;) {
-        l.w[l.count] = w;
-        l.h[l.count] = h;
-        l.off[l.count++] = l.bytes;
-        l.bytes += (uint64_t)w * h * 32u;
-        if ((w == 1u && h == 1u) || l.count == DECON_MAX_LEVELS) return l;
-        w = (w + 1u) / 2u;
-        h = (h + 1u) / 2u;
-    }
-}
-
-static void decon_dispatch(id<MTLComputeCommandEncoder> enc, uint32_t w, uint32_t h) {
-    [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-}
-
-// Leaves the filled finest level at decon_buf offset 0.
-static void encode_decontaminate(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, const DeconLevels *l,
-                                 id<MTLBuffer> src, id<MTLBuffer> alpha, uint32_t src_w, uint32_t src_h, uint32_t src_ch) {
-    DeconSeedParams sp = {src_w, src_h, src_ch, l->w[0], l->h[0]};
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:e->pso_decon_seed];
-    [enc setBuffer:alpha offset:0 atIndex:0];
-    [enc setBuffer:src offset:0 atIndex:1];
-    [enc setBuffer:e->decon_buf offset:0 atIndex:2];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-    decon_dispatch(enc, l->w[0], l->h[0]);
-    for (int i = 1; i < l->count; i++) {
-        DeconStepParams rp = {l->w[i - 1], l->h[i - 1], l->w[i], l->h[i]};
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:e->pso_decon_reduce];
-        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i - 1] atIndex:0];
-        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i] atIndex:1];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:2];
-        decon_dispatch(enc, l->w[i], l->h[i]);
-    }
-    for (int i = l->count - 2; i >= 0; i--) {
-        DeconStepParams fp = {l->w[i + 1], l->h[i + 1], l->w[i], l->h[i]};
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:e->pso_decon_fill];
-        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i + 1] atIndex:0];
-        [enc setBuffer:e->decon_buf offset:(NSUInteger)l->off[i] atIndex:1];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-        decon_dispatch(enc, l->w[i], l->h[i]);
-    }
-}
-
-// Binds apply_alpha_composite_rgba's buffers 5..7. The near level is the one whose texels are
-// about 1/24 of the long side. Without decontamination they only have to be bound.
-static void decon_bind_apply(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, const DeconLevels *l,
-                             uint32_t src_w, uint32_t src_h, bool on) {
-    uint32_t long_side = src_w > src_h ? src_w : src_h;
-    int n = 0;
-    while (n + 1 < l->count && (8ull << n) * 24u <= long_side) n++;
-    DeconApplyParams ap = {l->w[0], l->h[0], l->w[n], l->h[n], 4u << n};
-    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
-    [enc setBuffer:on ? e->decon_buf : e->minmax_buf offset:0 atIndex:6];
-    [enc setBuffer:on ? e->decon_buf : e->minmax_buf offset:on ? (NSUInteger)l->off[n] : 0 atIndex:7];
-}
-
-// Drops the keyframe and the previous frame; the next frame must be a keyframe.
-static void temporal_forget(RmbgMetalEngine *e) {
-    e->has_keyframe = e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
-}
-
-static bool temporal_ensure(RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
-    if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
-        temporal_forget(e);
-        e->t_w = w; e->t_h = h; e->t_ch = ch;
-    }
-    size_t q_bytes = (size_t)(w / 4u + 1u) * (size_t)(h / 4u + 1u) * 4u;
-    size_t block_bytes = (size_t)blocks(w) * (size_t)blocks(h) * 16u;
-    if (!ensure_private_buf(e->device, &e->q_cur_buf, &e->q_cur_cap, q_bytes) ||
-        !ensure_private_buf(e->device, &e->q_prev_buf, &e->q_prev_cap, q_bytes) ||
-        !ensure_private_buf(e->device, &e->motion_buf, &e->motion_cap, block_bytes) ||
-        !ensure_private_buf(e->device, &e->field_cur_buf, &e->field_cur_cap, block_bytes) ||
-        !ensure_private_buf(e->device, &e->field_prev_buf, &e->field_prev_cap, block_bytes)) {
+static bool build_pipelines(RmbgGpu *g, char *err, size_t err_cap) {
+    NSError *why = nil;
+    id<MTLLibrary> lib = [g->device newLibraryWithSource:[NSString stringWithUTF8String:kMetalSource]
+                                                 options:[[MTLCompileOptions alloc] init]
+                                                   error:&why];
+    if (!lib) {
+        set_err(err, err_cap, [NSString stringWithFormat:@"Metal source failed to compile: %@", [why localizedDescription]]);
         return false;
     }
-    if (e->smooth_cut > 0.0f &&
-        (!ensure_private_buf(e->device, &e->prev_src_buf, &e->prev_src_cap, (size_t)w * h * ch) ||
-         !ensure_private_buf(e->device, &e->prev_alpha_buf, &e->prev_alpha_cap, (size_t)w * h))) {
-        return false;
+    for (int i = 0; i < RMBG_K_COUNT; i++) {
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:KERNELS[i].name]];
+        if (fn) g->pipelines[i] = [g->device newComputePipelineStateWithFunction:fn error:&why];
+        if (!g->pipelines[i]) {
+            set_err(err, err_cap, [NSString stringWithFormat:@"pipeline %s failed: %@", KERNELS[i].name,
+                                   fn ? [why localizedDescription] : @"missing function"]);
+            return false;
+        }
     }
     return true;
 }
 
-static void temporal_run(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
-                         NSUInteger gx, NSUInteger gy, NSUInteger lx, NSUInteger ly) {
-    [enc setComputePipelineState:pso];
-    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(lx, ly, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-}
-
-// Quarter-res luma of the source, then its motion against the previous frame if there is one.
-static void temporal_motion(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src) {
-    uint32_t qw = quarter(e->t_w), qh = quarter(e->t_h);
-    uint32_t bw = blocks(e->t_w), bh = blocks(e->t_h);
-    LumaParams lp = { e->t_w, e->t_h, e->t_ch, qw, qh };
-    [enc setBuffer:src offset:0 atIndex:0];
-    [enc setBuffer:e->q_cur_buf offset:0 atIndex:1];
-    [enc setBytes:&lp length:sizeof(lp) atIndex:2];
-    temporal_run(enc, e->pso_luma, (qw + 15u) / 16u, (qh + 15u) / 16u, 16, 16);
-    if (!e->has_q_prev) return;
-    MotionParams mp = { qw, qh, bw, bh };
-    [enc setBuffer:e->q_cur_buf offset:0 atIndex:0];
-    [enc setBuffer:e->q_prev_buf offset:0 atIndex:1];
-    [enc setBuffer:e->motion_buf offset:0 atIndex:2];
-    [enc setBytes:&mp length:sizeof(mp) atIndex:3];
-    temporal_run(enc, e->pso_motion, bw, bh, 64, 1);
-}
-
-static void temporal_stats(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> field) {
-    StatsParams sp = { blocks(e->t_w) * blocks(e->t_h) };
-    [enc setBuffer:field offset:0 atIndex:0];
-    [enc setBuffer:e->stats_buf offset:0 atIndex:1];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-    temporal_run(enc, e->pso_stats, 1, 1, 1, 1);
-}
-
-// Filters the alpha in place. Needs temporal_motion() earlier in the same frame.
-static void temporal_smooth(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, id<MTLBuffer> alpha) {
-    if (e->smooth_cut <= 0.0f || !e->has_smooth_prev) return;
-    temporal_stats(e, enc, e->motion_buf);
-    SmoothParams sp = { e->t_w, e->t_h, e->t_ch, blocks(e->t_w), blocks(e->t_h), e->smooth_cut };
-    [enc setBuffer:src offset:0 atIndex:0];
-    [enc setBuffer:e->prev_src_buf offset:0 atIndex:1];
-    [enc setBuffer:e->prev_alpha_buf offset:0 atIndex:2];
-    [enc setBuffer:alpha offset:0 atIndex:3];
-    [enc setBuffer:e->motion_buf offset:0 atIndex:4];
-    [enc setBuffer:e->stats_buf offset:0 atIndex:5];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-    temporal_run(enc, e->pso_smooth, blocks(e->t_w), blocks(e->t_h), 16, 16);
-}
-
-// Makes the current frame the previous one. Ends enc, blits, and returns a new encoder.
-static id<MTLComputeCommandEncoder> temporal_advance(
-    RmbgMetalEngine *e, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc,
-    id<MTLBuffer> src, id<MTLBuffer> alpha, bool keyframe, bool warped) {
-    size_t pix = (size_t)e->t_w * (size_t)e->t_h;
-    size_t src_bytes = pix * e->t_ch;
-    [enc endEncoding];
-    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-    [bl copyFromBuffer:e->q_cur_buf sourceOffset:0 toBuffer:e->q_prev_buf destinationOffset:0 size:(size_t)quarter(e->t_w) * quarter(e->t_h) * 4u];
-    e->has_q_prev = 1;
-    if (keyframe) {
-        [bl copyFromBuffer:src sourceOffset:0 toBuffer:e->key_src_buf destinationOffset:0 size:src_bytes];
-        [bl copyFromBuffer:alpha sourceOffset:0 toBuffer:e->key_alpha_buf destinationOffset:0 size:pix];
-        e->has_field = 0;
-    }
-    if (warped) {
-        [bl copyFromBuffer:e->field_cur_buf sourceOffset:0 toBuffer:e->field_prev_buf destinationOffset:0 size:(size_t)blocks(e->t_w) * blocks(e->t_h) * 16u];
-        e->has_field = 1;
-    }
-    if (e->smooth_cut > 0.0f) {
-        [bl copyFromBuffer:src sourceOffset:0 toBuffer:e->prev_src_buf destinationOffset:0 size:src_bytes];
-        [bl copyFromBuffer:alpha sourceOffset:0 toBuffer:e->prev_alpha_buf destinationOffset:0 size:pix];
-        e->has_smooth_prev = 1;
-    }
-    e->diff_ready = 0;
-    [bl endEncoding];
-    return [cb computeCommandEncoder];
-}
-
-int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh) {
-    if (!handle) return -1;
-    RmbgMetalEngine *e = (RmbgMetalEngine *)(uintptr_t)handle;
-    e->smooth_cut = cut_thresh;
-    temporal_forget(e);
-    return 0;
-}
-
-int32_t rmbg_metal_infer(
-    uint64_t handle,
-    const uint8_t *src_pixels,
-    uint32_t src_w,
-    uint32_t src_h,
-    uint32_t src_ch,
-    uint32_t bg_mode,
-    uint32_t bg_rgb_packed,
-    const uint8_t *bg_rgba,
-    uint32_t bg_w,
-    uint32_t bg_h,
-    uint32_t feather_radius,
-    uint32_t effect_flags,
-    uint32_t save_as_keyframe,
-    uint8_t *out_rgba,
-    uint64_t out_rgba_cap,
-    uint8_t *out_alpha,
-    uint64_t out_alpha_cap,
-    float *out_gpu_ms
-) {
+RmbgGpu *rmbg_gpu_open(char *err, size_t err_cap) {
     @autoreleasepool {
-        if (!handle || !src_pixels || src_w == 0 || src_h == 0 || (src_ch != 3 && src_ch != 4)) return -1;
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-        eng->last_err[0] = 0;
+        RmbgGpu *g = (RmbgGpu *)calloc(1, sizeof(*g));
+        if (!g) {
+            set_err(err, err_cap, @"out of memory");
+            return NULL;
+        }
+        g->device = MTLCreateSystemDefaultDevice();
+        g->queue = [g->device newCommandQueue];
+        if (!g->queue) {
+            set_err(err, err_cap, @"no Metal device");
+            rmbg_gpu_close(g);
+            return NULL;
+        }
+        snprintf(g->name, sizeof(g->name), "%s", [[g->device name] UTF8String]);
+        if (!build_pipelines(g, err, err_cap)) {
+            rmbg_gpu_close(g);
+            return NULL;
+        }
+        return g;
+    }
+}
 
-        size_t src_bytes = (size_t)src_w * (size_t)src_h * (size_t)src_ch;
-        size_t pix_count = (size_t)src_w * (size_t)src_h;
-        size_t rgba_bytes = pix_count * 4u;
-        if (out_rgba_cap == 0) out_rgba = NULL;
-        else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
-        if (out_alpha_cap == 0) out_alpha = NULL;
-        else if (out_alpha && out_alpha_cap < pix_count) return -21;
-        if (rmbg_bad_composite_args(src_w, src_h, eng->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
+const char *rmbg_gpu_name(const RmbgGpu *g) {
+    return g->name;
+}
 
-        uint32_t supplied = (effect_flags & RMBG_EFFECT_SUPPLIED_MASK) != 0u ? 1u : 0u;
-        if (supplied && !out_alpha) return -24;
-        if (supplied && save_as_keyframe) return -1;
+bool rmbg_gpu_load_weights(RmbgGpu *g, const void *map, size_t len, bool *keeps_map, char *err, size_t err_cap) {
+    @autoreleasepool {
+        *keeps_map = true;
+        g->bufs[RMBG_BUF_WEIGHTS] = [g->device newBufferWithBytesNoCopy:(void *)map
+                                                                 length:len
+                                                                options:MTLResourceStorageModeShared
+                                                            deallocator:nil];
+        if (!g->bufs[RMBG_BUF_WEIGHTS]) set_err(err, err_cap, @"cannot map the weights into the GPU");
+        return g->bufs[RMBG_BUF_WEIGHTS] != nil;
+    }
+}
 
-        id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
-        if (!sbuf) return -2;
-        memcpy([sbuf contents], src_pixels, src_bytes);
+bool rmbg_gpu_reserve(RmbgGpu *g, uint32_t buf, uint64_t bytes, bool cpu) {
+    @autoreleasepool {
+        if (bytes == 0) bytes = 16;
+        id<MTLBuffer> old = g->bufs[buf];
+        if (old && [old length] >= bytes && (!cpu || [old storageMode] == MTLStorageModeShared)) return true;
+        g->bufs[buf] = [g->device newBufferWithLength:(NSUInteger)((bytes + 4095u) & ~4095ull)
+                                              options:cpu ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+        return g->bufs[buf] != nil;
+    }
+}
 
-        id<MTLBuffer> bbuf = eng->bg_buf;
-        if (bg_mode == 2 && bg_rgba && bg_w > 0 && bg_h > 0) {
-            size_t bg_bytes = (size_t)bg_w * (size_t)bg_h * 4u;
-            bbuf = ensure_shared_buf(eng->device, &eng->bg_buf, &eng->bg_cap, bg_bytes);
-            if (!bbuf) return -3;
-            memcpy([bbuf contents], bg_rgba, bg_bytes);
+bool rmbg_gpu_begin(RmbgGpu *g) {
+    @autoreleasepool {
+        g->commands = [g->queue commandBuffer];
+        return g->commands != nil;
+    }
+}
+
+// The buffer is shared, and the GPU does not start before rmbg_gpu_finish commits the frame.
+void rmbg_gpu_upload(RmbgGpu *g, uint32_t buf, const void *data, uint64_t bytes) {
+    memcpy([g->bufs[buf] contents], data, bytes);
+}
+
+void rmbg_gpu_copy(RmbgGpu *g, uint32_t from, uint32_t to, uint64_t bytes) {
+    @autoreleasepool {
+        if (!g->blit) {
+            end_encoding(g);
+            g->blit = [g->commands blitCommandEncoder];
+        }
+        [g->blit copyFromBuffer:g->bufs[from] sourceOffset:0 toBuffer:g->bufs[to] destinationOffset:0 size:(NSUInteger)bytes];
+    }
+}
+
+void rmbg_gpu_run(RmbgGpu *g, RmbgKernel kernel, const RmbgBind *binds, int bind_count,
+                  const void *params, uint32_t param_bytes, uint32_t x, uint32_t y, uint32_t z) {
+    @autoreleasepool {
+        if (g->compute) {
+            [g->compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
         } else {
-            bbuf = ensure_shared_buf(eng->device, &eng->bg_buf, &eng->bg_cap, 16);
+            end_encoding(g);
+            g->compute = [g->commands computeCommandEncoder];
         }
-
-        id<MTLBuffer> out_r = ensure_shared_buf(eng->device, &eng->out_rgba_buf, &eng->out_rgba_cap, out_rgba ? rgba_bytes : 16);
-        uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
-        uint32_t smooth = eng->smooth_cut > 0.0f ? 1u : 0u;
-        uint32_t temporal = (!supplied && (save_as_keyframe != 0u || smooth != 0u)) ? 1u : 0u;
-        id<MTLBuffer> out_a = ensure_shared_buf(eng->device, &eng->out_alpha_buf, &eng->out_alpha_cap,
-                                                (out_alpha || feather_radius > 0u || do_decon != 0u || temporal != 0u) ? pix_count : 16);
-        id<MTLBuffer> tmp_a = (feather_radius > 0)
-            ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
-            : out_a;
-        if (!bbuf || !out_r || !out_a || !tmp_a) return -4;
-        if (supplied) memcpy([out_a contents], out_alpha, pix_count);
-        uint32_t do_refine = (!supplied && (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u) ? 1u : 0u;
-        id<MTLBuffer> rbuf = nil;
-        if (do_refine) {
-            size_t refine_bytes = (size_t)eng->header.input_w * (size_t)eng->header.input_h * 40u;
-            rbuf = ensure_private_buf(eng->device, &eng->refine_buf, &eng->refine_cap, refine_bytes);
-            if (!rbuf) {
-                set_err(eng->last_err, sizeof(eng->last_err), "failed allocating edge refinement buffer");
-                return -2;
-            }
+        id<MTLComputeCommandEncoder> enc = g->compute;
+        [enc setComputePipelineState:g->pipelines[kernel]];
+        for (int i = 0; i < bind_count; i++) {
+            [enc setBuffer:g->bufs[binds[i].buf] offset:(NSUInteger)binds[i].offset atIndex:(NSUInteger)i];
         }
-        DeconLevels decon = decon_levels(src_w, src_h);
-        if (do_decon && !ensure_private_buf(eng->device, &eng->decon_buf, &eng->decon_cap, (size_t)decon.bytes)) {
-            set_err(eng->last_err, sizeof(eng->last_err), "failed allocating decontamination buffer");
-            return -2;
-        }
-        if (save_as_keyframe) eng->has_keyframe = 0;
-        if (save_as_keyframe &&
-            (!ensure_shared_buf(eng->device, &eng->key_src_buf, &eng->key_src_cap, src_bytes) ||
-             !ensure_shared_buf(eng->device, &eng->key_alpha_buf, &eng->key_alpha_cap, pix_count))) {
-            return -5;
-        }
-        if (temporal && !temporal_ensure(eng, src_w, src_h, src_ch)) return -5;
-
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        // 1. Preprocess input -> slot 0
-        PreprocessParams pp;
-        pp.src_w = src_w; pp.src_h = src_h; pp.src_ch = src_ch;
-        pp.dst_w = eng->header.input_w; pp.dst_h = eng->header.input_h;
-        pp.mean[0] = eng->header.norm_mean[0];
-        pp.mean[1] = eng->header.norm_mean[1];
-        pp.mean[2] = eng->header.norm_mean[2];
-        pp.std[0] = eng->header.norm_std[0];
-        pp.std[1] = eng->header.norm_std[1];
-        pp.std[2] = eng->header.norm_std[2];
-        // Compute max_px matching rembg normalize()
-        uint8_t max_px = 0;
-        for (size_t i = 0; i < src_bytes; i++) {
-            if (src_ch == 4 && (i & 3) == 3) continue;
-            if (src_pixels[i] > max_px) max_px = src_pixels[i];
-            if (max_px == 255) break;
-        }
-        pp.max_px_inv = (max_px > 0) ? (1.0f / (float)max_px) : 0.0f;
-
-        size_t ltmp_bytes = (size_t)src_h * (size_t)pp.dst_w * 8u;
-        id<MTLBuffer> ltmp = ensure_private_buf(eng->device, &eng->lanczos_tmp_buf, &eng->lanczos_tmp_cap, ltmp_bytes);
-        if (!ltmp) { [enc endEncoding]; return -22; }
-        if (!supplied) {
-            [enc setComputePipelineState:eng->pso_lanczos_h];
-            [enc setBuffer:sbuf offset:0 atIndex:0];
-            [enc setBuffer:ltmp offset:0 atIndex:1];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(pp.dst_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_lanczos_v];
-            [enc setBuffer:ltmp offset:0 atIndex:0];
-            [enc setBuffer:eng->slot_bufs[0] offset:0 atIndex:1];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(pp.dst_w, pp.dst_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        }
-
-        // 2. Run all graph ops in single encoder with buffer memory barriers
-        for (uint32_t i = 0; i < (supplied ? 0u : eng->header.op_count); i++) {
-            const RmbgOpDesc *op = &eng->ops[i];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            if (op->op_type == OP_CONV2D) {
-                const RmbgTensorDesc *wt = &eng->tensors[op->w_tensor];
-                const RmbgTensorDesc *bt = &eng->tensors[op->b_tensor];
-                ConvParams cp;
-                cp.h_in = op->h_in; cp.w_in = op->w_in; cp.c_in = op->c_in;
-                cp.h_out = op->h_out; cp.w_out = op->w_out; cp.c_out = op->c_out;
-                cp.kh = op->kh; cp.kw = op->kw; cp.sh = op->sh; cp.sw = op->sw;
-                cp.ph = op->ph; cp.pw = op->pw; cp.dh = op->dh; cp.dw = op->dw;
-                cp.n_pad = (op->flags & (FLAG_CONV_IN_4CH | FLAG_CONV_OUT_1CH)) ? op->c_out : wt->dims[1];
-                cp.fuse_relu = (op->flags & FLAG_FUSE_RELU) ? 1u : 0u;
-
-                if (op->flags & FLAG_CONV_IN_4CH) {
-                    [enc setComputePipelineState:eng->pso_conv_in];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)wt->offset atIndex:1];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)bt->offset atIndex:2];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    [enc dispatchThreads:MTLSizeMake(op->c_out >> 2, op->w_out, op->h_out)
-                   threadsPerThreadgroup:MTLSizeMake(16, 4, 4)];
-                } else if (op->flags & FLAG_CONV_OUT_1CH) {
-                    [enc setComputePipelineState:eng->pso_conv_out1];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)wt->offset atIndex:1];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)bt->offset atIndex:2];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    [enc dispatchThreads:MTLSizeMake(op->w_out, op->h_out, 1)
-                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                } else if (op->kh == 3 && op->kw == 3 && op->sh == 1 && op->sw == 1 &&
-                           op->dh == 1 && op->dw == 1 && op->ph == 1 && op->pw == 1 &&
-                           (op->c_out & 63u) == 0u && (op->c_in & 15u) == 0u) {
-                    [enc setComputePipelineState:eng->pso_conv_halo_n64];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)wt->offset atIndex:1];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)bt->offset atIndex:2];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    uint32_t tg_x = op->c_out >> 6;
-                    uint32_t tg_y = (op->w_out + 7u) / 8u;
-                    uint32_t tg_z = (op->h_out + 3u) / 4u;
-                    [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, tg_z)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                    [enc setComputePipelineState:eng->pso_conv_sg];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)wt->offset atIndex:1];
-                    [enc setBuffer:eng->weights_buf offset:(NSUInteger)bt->offset atIndex:2];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    uint32_t M = (uint32_t)op->h_out * (uint32_t)op->w_out;
-                    uint32_t tg_x = (op->c_out + 31u) / 32u;
-                    uint32_t tg_y = (M + 31u) / 32u;
-                    [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-            } else if (op->op_type == OP_MAXPOOL2D) {
-                ElemParams ep = {op->h_in, op->w_in, op->c_in, op->h_out, op->w_out, 0, op->flags};
-                [enc setComputePipelineState:eng->pso_maxpool];
-                [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:1];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:2];
-                uint32_t c4 = op->c_in >> 2;
-                [enc dispatchThreads:MTLSizeMake(c4, op->w_out, op->h_out)
-               threadsPerThreadgroup:MTLSizeMake(MIN(c4, 16u), MIN((uint32_t)op->w_out, 4u), MIN((uint32_t)op->h_out, 4u))];
-            } else if (op->op_type == OP_UPSAMPLE_BILINEAR) {
-                ElemParams ep = {op->h_in, op->w_in, op->c_in, op->h_out, op->w_out, 0, op->flags};
-                if ((op->c_in & 3u) == 0u) {
-                    uint32_t c4 = op->c_in >> 2;
-                    [enc setComputePipelineState:eng->pso_upsample_v4];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:1];
-                    [enc setBytes:&ep length:sizeof(ep) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(c4, op->w_out, op->h_out)
-                   threadsPerThreadgroup:MTLSizeMake(MIN(c4, 16u), MIN((uint32_t)op->w_out, 4u), MIN((uint32_t)op->h_out, 4u))];
-                } else {
-                    [enc setComputePipelineState:eng->pso_upsample_s];
-                    [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                    [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:1];
-                    [enc setBytes:&ep length:sizeof(ep) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(op->c_in, op->w_out, op->h_out)
-                   threadsPerThreadgroup:MTLSizeMake(1, 16, 16)];
-                }
-            } else if (op->op_type == OP_CONCAT) {
-                ElemParams ep = {op->h_in, op->w_in, op->c_in, op->h_out, op->w_out, op->in1_c, op->flags};
-                uint32_t co4 = op->c_out >> 2;
-                uint32_t M = (uint32_t)op->h_out * (uint32_t)op->w_out;
-                [enc setComputePipelineState:eng->pso_concat];
-                [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                [enc setBuffer:eng->slot_bufs[op->in1_slot] offset:0 atIndex:1];
-                [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:2];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(co4, M, 1)
-               threadsPerThreadgroup:MTLSizeMake(MIN(co4, 32u), MIN(M, 8u), 1)];
-            } else if (op->op_type == OP_ADD) {
-                ElemParams ep = {op->h_in, op->w_in, op->c_in, op->h_out, op->w_out, 0, op->flags};
-                uint32_t total = ((uint32_t)op->h_out * (uint32_t)op->w_out * (uint32_t)op->c_in) >> 2;
-                [enc setComputePipelineState:eng->pso_add];
-                [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                [enc setBuffer:eng->slot_bufs[op->in1_slot] offset:0 atIndex:1];
-                [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:2];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if (op->op_type == OP_SIGMOID) {
-                uint32_t count = (uint32_t)op->h_out * (uint32_t)op->w_out * (uint32_t)op->c_out;
-                [enc setComputePipelineState:eng->pso_reset_mm];
-                [enc setBuffer:eng->minmax_buf offset:0 atIndex:0];
-                [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:eng->pso_sigmoid_mm];
-                [enc setBuffer:eng->slot_bufs[op->in0_slot] offset:0 atIndex:0];
-                [enc setBuffer:eng->slot_bufs[op->out_slot] offset:0 atIndex:1];
-                [enc setBuffer:eng->minmax_buf offset:0 atIndex:2];
-                [enc setBytes:&count length:sizeof(count) atIndex:3];
-                uint32_t ntg = (count + 255u) / 256u;
-                [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-        }
-
-        // 3. Optional background bokeh blur (bg_mode == 3)
-        uint32_t eff_bg_mode = bg_mode;
-        uint32_t eff_bg_w = bg_w, eff_bg_h = bg_h;
-        if (bg_mode == RMBG_BG_BLUR_SOURCE && out_rgba != NULL) {
-            uint32_t br = bg_rgb_packed;
-            if (br < 1u) br = 1u;
-            if (br > 64u) br = 64u;
-            bbuf = ensure_private_buf(eng->device, &eng->blur_dst_buf, &eng->blur_dst_cap, rgba_bytes);
-            id<MTLBuffer> btmp = ensure_private_buf(eng->device, &eng->blur_tmp_buf, &eng->blur_tmp_cap, rgba_bytes);
-            if (!bbuf || !btmp) { [enc endEncoding]; return -23; }
-            BlurParams bp = {src_w, src_h, src_ch, br};
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_blur_h];
-            [enc setBuffer:sbuf offset:0 atIndex:0];
-            [enc setBuffer:btmp offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_blur_v];
-            [enc setBuffer:btmp offset:0 atIndex:0];
-            [enc setBuffer:bbuf offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            eff_bg_mode = RMBG_BG_IMAGE_RGBA;
-            eff_bg_w = src_w; eff_bg_h = src_h;
-        }
-
-        // 4. Stretch + upsample + composite
-        uint32_t need_post_comp = (feather_radius > 0u || do_decon != 0u || smooth != 0u || supplied) ? 1u : 0u;
-        uint32_t need_alpha = (out_alpha != NULL || need_post_comp != 0u || save_as_keyframe != 0u) ? 1u : 0u;
-        uint32_t need_rgba_now = (out_rgba != NULL && need_post_comp == 0u) ? 1u : 0u;
-        CompositeParams cmp;
-        cmp.prob_w = eng->header.input_w; cmp.prob_h = eng->header.input_h;
-        cmp.dst_w = src_w; cmp.dst_h = src_h;
-        cmp.src_ch = src_ch;
-        cmp.bg_mode = eff_bg_mode; cmp.bg_rgb = bg_rgb_packed;
-        cmp.bg_w = eff_bg_w; cmp.bg_h = eff_bg_h;
-        cmp.write_rgba = need_rgba_now;
-        cmp.write_alpha = need_alpha;
-        cmp.stretch = 1u;
-
-        NSUInteger refine_n = (NSUInteger)eng->header.input_w * (NSUInteger)eng->header.input_h;
-        NSUInteger refine_q = refine_n * 16u, refine_ab = refine_q + refine_n * 8u;
-        if (do_refine) {
-            MTLSize grid = MTLSizeMake(cmp.prob_w, cmp.prob_h, 1);
-            MTLSize tg = MTLSizeMake(16, 16, 1);
-            RefineDownParams dp = {cmp.prob_w, cmp.prob_h, src_w, src_h, src_ch, 1u, pp.max_px_inv};
-            RefineGridParams gp = {cmp.prob_w, cmp.prob_h};
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_refine_down];
-            [enc setBuffer:eng->slot_bufs[eng->final_slot] offset:0 atIndex:0];
-            [enc setBuffer:eng->minmax_buf offset:0 atIndex:1];
-            [enc setBuffer:sbuf offset:0 atIndex:2];
-            [enc setBuffer:rbuf offset:0 atIndex:3];
-            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_refine_color];
-            [enc setBuffer:rbuf offset:0 atIndex:0];
-            [enc setBuffer:rbuf offset:refine_q atIndex:1];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:2];
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_refine_fit];
-            [enc setBuffer:rbuf offset:0 atIndex:0];
-            [enc setBuffer:rbuf offset:refine_q atIndex:1];
-            [enc setBuffer:rbuf offset:refine_ab atIndex:2];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_refine_mean];
-            [enc setBuffer:rbuf offset:refine_ab atIndex:0];
-            [enc setBuffer:rbuf offset:0 atIndex:1];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:2];
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-        }
-
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:do_refine ? eng->pso_composite_refine : eng->pso_composite];
-        if (do_refine) {
-            [enc setBuffer:rbuf offset:0 atIndex:7];
-            [enc setBuffer:rbuf offset:refine_q atIndex:8];
-            [enc setBytes:&pp.max_px_inv length:sizeof(pp.max_px_inv) atIndex:9];
-        }
-        [enc setBuffer:eng->slot_bufs[eng->final_slot] offset:0 atIndex:0];
-        [enc setBuffer:eng->minmax_buf offset:0 atIndex:1];
-        [enc setBuffer:sbuf offset:0 atIndex:2];
-        [enc setBuffer:bbuf offset:0 atIndex:3];
-        [enc setBuffer:out_r offset:0 atIndex:4];
-        [enc setBuffer:out_a offset:0 atIndex:5];
-        [enc setBytes:&cmp length:sizeof(cmp) atIndex:6];
-        if (!supplied) [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-        // Before feathering, so warped and smoothed frames are not feathered twice.
-        if (temporal) {
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            temporal_motion(eng, enc, sbuf);
-            temporal_smooth(eng, enc, sbuf, out_a);
-            enc = temporal_advance(eng, cb, enc, sbuf, out_a, save_as_keyframe != 0u, false);
-        }
-
-        // Before feathering: the unfeathered alpha says which pixels are pure.
-        if (do_decon) encode_decontaminate(eng, enc, &decon, sbuf, out_a, src_w, src_h, src_ch);
-
-        if (feather_radius > 0) {
-            FeatherParams fp = {src_w, src_h, feather_radius};
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_feather_h];
-            [enc setBuffer:out_a offset:0 atIndex:0];
-            [enc setBuffer:tmp_a offset:0 atIndex:1];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_feather_v];
-            [enc setBuffer:tmp_a offset:0 atIndex:0];
-            [enc setBuffer:out_a offset:0 atIndex:1];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        }
-
-        if (need_post_comp && out_rgba) {
-            cmp.stretch = do_decon;
-            [enc endEncoding];
-            enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:eng->pso_apply_comp];
-            [enc setBuffer:out_a offset:0 atIndex:0];
-            [enc setBuffer:sbuf offset:0 atIndex:1];
-            [enc setBuffer:bbuf offset:0 atIndex:2];
-            [enc setBuffer:out_r offset:0 atIndex:3];
-            [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
-            decon_bind_apply(eng, enc, &decon, src_w, src_h, do_decon != 0u);
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        }
-
-        [enc endEncoding];
-
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
-            NSError *e = [cb error];
-            temporal_forget(eng);
-            set_err(eng->last_err, sizeof(eng->last_err), e ? [[e localizedDescription] UTF8String] : "GPU execution failed");
-            return -6;
-        }
-        if (save_as_keyframe) {
-            eng->key_w = src_w; eng->key_h = src_h; eng->key_ch = src_ch;
-            eng->has_keyframe = 1;
-        }
-        if (out_gpu_ms) {
-            *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
-        }
-        if (out_rgba) memcpy(out_rgba, [out_r contents], rgba_bytes);
-        if (out_alpha) memcpy(out_alpha, [out_a contents], pix_count);
-        return 0;
-    }
-}
-
-int32_t rmbg_metal_video_diff(
-    uint64_t handle,
-    const uint8_t *src_pixels,
-    uint32_t src_w,
-    uint32_t src_h,
-    uint32_t src_ch,
-    float *out_stats4,
-    float *out_gpu_ms
-) {
-    @autoreleasepool {
-        if (!handle || !src_pixels || !out_stats4) return -1;
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-        if (!eng->has_keyframe || eng->key_w != src_w || eng->key_h != src_h || eng->key_ch != src_ch) {
-            return -2;
-        }
-        size_t src_bytes = (size_t)src_w * (size_t)src_h * (size_t)src_ch;
-        id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
-        if (!sbuf) return -3;
-        memcpy([sbuf contents], src_pixels, src_bytes);
-
-        if (!temporal_ensure(eng, src_w, src_h, src_ch)) return -3;
-        if (!eng->has_q_prev) return -2;
-
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        temporal_motion(eng, enc, sbuf);
-        ComposeParams cp = { src_w, src_h, src_ch, blocks(src_w), blocks(src_h), (uint32_t)eng->has_field };
-        [enc setBuffer:sbuf offset:0 atIndex:0];
-        [enc setBuffer:eng->key_src_buf offset:0 atIndex:1];
-        [enc setBuffer:eng->key_alpha_buf offset:0 atIndex:2];
-        [enc setBuffer:eng->motion_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->field_prev_buf offset:0 atIndex:4];
-        [enc setBuffer:eng->field_cur_buf offset:0 atIndex:5];
-        [enc setBytes:&cp length:sizeof(cp) atIndex:6];
-        temporal_run(enc, eng->pso_compose, (cp.bw + 7u) / 8u, (cp.bh + 7u) / 8u, 8, 8);
-        temporal_stats(eng, enc, eng->field_cur_buf);
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
-            temporal_forget(eng);
-            return -4;
-        }
-        eng->diff_ready = 1;
-        memcpy(out_stats4, [eng->stats_buf contents], 4 * sizeof(float));
-        if (out_gpu_ms) {
-            *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
-        }
-        return 0;
-    }
-}
-
-int32_t rmbg_metal_video_delta_refine(
-    uint64_t handle,
-    const uint8_t *src_pixels,
-    uint32_t src_w,
-    uint32_t src_h,
-    uint32_t src_ch,
-    uint32_t bg_mode,
-    uint32_t bg_rgb_packed,
-    const uint8_t *bg_rgba,
-    uint32_t bg_w,
-    uint32_t bg_h,
-    uint32_t feather_radius,
-    uint32_t effect_flags,
-    uint8_t *out_rgba,
-    uint64_t out_rgba_cap,
-    uint8_t *out_alpha,
-    uint64_t out_alpha_cap,
-    float *out_gpu_ms
-) {
-    @autoreleasepool {
-        if (!handle || !src_pixels) return -1;
-        RmbgMetalEngine *eng = (RmbgMetalEngine *)(uintptr_t)handle;
-        if (!eng->has_keyframe || eng->key_w != src_w || eng->key_h != src_h || eng->key_ch != src_ch) return -2;
-        if (!eng->diff_ready) return -2;
-
-        size_t src_bytes = (size_t)src_w * (size_t)src_h * (size_t)src_ch;
-        size_t pix_count = (size_t)src_w * (size_t)src_h;
-        size_t rgba_bytes = pix_count * 4u;
-        if (out_rgba_cap == 0) out_rgba = NULL;
-        else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
-        if (out_alpha_cap == 0) out_alpha = NULL;
-        else if (out_alpha && out_alpha_cap < pix_count) return -21;
-        if (rmbg_bad_composite_args(src_w, src_h, eng->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
-
-        id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
-        if (!sbuf) return -3;
-        memcpy([sbuf contents], src_pixels, src_bytes);
-
-        id<MTLBuffer> bbuf = eng->bg_buf;
-        if (bg_mode == 2 && bg_rgba && bg_w > 0 && bg_h > 0) {
-            size_t bg_bytes = (size_t)bg_w * (size_t)bg_h * 4u;
-            bbuf = ensure_shared_buf(eng->device, &eng->bg_buf, &eng->bg_cap, bg_bytes);
-            if (!bbuf) return -4;
-            memcpy([bbuf contents], bg_rgba, bg_bytes);
+        if (param_bytes > 0) [enc setBytes:params length:param_bytes atIndex:(NSUInteger)bind_count];
+        const uint32_t *t = KERNELS[kernel].tile, *n = KERNELS[kernel].group;
+        if (t[0] != 0) {
+            [enc dispatchThreadgroups:MTLSizeMake((x + t[0] - 1u) / t[0], (y + t[1] - 1u) / t[1], (z + t[2] - 1u) / t[2])
+                threadsPerThreadgroup:MTLSizeMake(n[0], n[1], n[2])];
         } else {
-            bbuf = ensure_shared_buf(eng->device, &eng->bg_buf, &eng->bg_cap, 16);
+            [enc dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(MIN(x, n[0]), MIN(y, n[1]), MIN(z, n[2]))];
         }
-
-        id<MTLBuffer> out_r = ensure_shared_buf(eng->device, &eng->out_rgba_buf, &eng->out_rgba_cap, out_rgba ? rgba_bytes : 16);
-        uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
-        uint32_t smooth = eng->smooth_cut > 0.0f ? 1u : 0u;
-        id<MTLBuffer> out_a = ensure_shared_buf(eng->device, &eng->out_alpha_buf, &eng->out_alpha_cap,
-                                                (out_alpha || feather_radius > 0u || do_decon != 0u || smooth != 0u) ? pix_count : 16);
-        id<MTLBuffer> tmp_a = (feather_radius > 0)
-            ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
-            : out_a;
-        if (!bbuf || !out_r || !out_a || !tmp_a) return -4;
-        uint32_t need_post = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
-        if (!temporal_ensure(eng, src_w, src_h, src_ch)) return -3;
-        DeconLevels decon = decon_levels(src_w, src_h);
-        if (do_decon && !ensure_private_buf(eng->device, &eng->decon_buf, &eng->decon_cap, (size_t)decon.bytes)) return -4;
-        uint32_t eff_bg_mode = bg_mode;
-        uint32_t eff_bg_w = bg_w, eff_bg_h = bg_h;
-
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        if (bg_mode == RMBG_BG_BLUR_SOURCE && out_rgba != NULL) {
-            uint32_t br = bg_rgb_packed;
-            if (br < 1u) br = 1u;
-            if (br > 64u) br = 64u;
-            bbuf = ensure_private_buf(eng->device, &eng->blur_dst_buf, &eng->blur_dst_cap, rgba_bytes);
-            id<MTLBuffer> btmp = ensure_private_buf(eng->device, &eng->blur_tmp_buf, &eng->blur_tmp_cap, rgba_bytes);
-            if (!bbuf || !btmp) { [enc endEncoding]; return -23; }
-            BlurParams bp = {src_w, src_h, src_ch, br};
-            [enc setComputePipelineState:eng->pso_blur_h];
-            [enc setBuffer:sbuf offset:0 atIndex:0];
-            [enc setBuffer:btmp offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_blur_v];
-            [enc setBuffer:btmp offset:0 atIndex:0];
-            [enc setBuffer:bbuf offset:0 atIndex:1];
-            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            eff_bg_mode = RMBG_BG_IMAGE_RGBA;
-            eff_bg_w = src_w; eff_bg_h = src_h;
-        }
-
-        WarpParams wp = {
-            src_w, src_h, src_ch, eff_bg_mode, bg_rgb_packed, eff_bg_w, eff_bg_h,
-            (out_rgba != NULL && need_post == 0u) ? 1u : 0u,
-            (out_alpha != NULL || need_post != 0u) ? 1u : 0u,
-            blocks(src_w), blocks(src_h)
-        };
-
-        [enc setBuffer:sbuf offset:0 atIndex:0];
-        [enc setBuffer:eng->key_src_buf offset:0 atIndex:1];
-        [enc setBuffer:eng->key_alpha_buf offset:0 atIndex:2];
-        [enc setBuffer:bbuf offset:0 atIndex:3];
-        [enc setBuffer:out_r offset:0 atIndex:4];
-        [enc setBuffer:out_a offset:0 atIndex:5];
-        [enc setBuffer:eng->field_cur_buf offset:0 atIndex:6];
-        [enc setBytes:&wp length:sizeof(wp) atIndex:7];
-        temporal_run(enc, eng->pso_warp, blocks(src_w), blocks(src_h), 16, 16);
-        temporal_smooth(eng, enc, sbuf, out_a);
-        enc = temporal_advance(eng, cb, enc, sbuf, out_a, false, true);
-
-        // Before feathering: the unfeathered alpha says which pixels are pure.
-        if (do_decon) encode_decontaminate(eng, enc, &decon, sbuf, out_a, src_w, src_h, src_ch);
-
-        if (feather_radius > 0u) {
-            FeatherParams fp = {src_w, src_h, feather_radius};
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_feather_h];
-            [enc setBuffer:out_a offset:0 atIndex:0];
-            [enc setBuffer:tmp_a offset:0 atIndex:1];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:eng->pso_feather_v];
-            [enc setBuffer:tmp_a offset:0 atIndex:0];
-            [enc setBuffer:out_a offset:0 atIndex:1];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        }
-        if (need_post && out_rgba) {
-            CompositeParams cmp = {src_w, src_h, src_w, src_h, src_ch, eff_bg_mode, bg_rgb_packed, eff_bg_w, eff_bg_h, 1, 0, do_decon};
-            [enc endEncoding];
-            enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:eng->pso_apply_comp];
-            [enc setBuffer:out_a offset:0 atIndex:0];
-            [enc setBuffer:sbuf offset:0 atIndex:1];
-            [enc setBuffer:bbuf offset:0 atIndex:2];
-            [enc setBuffer:out_r offset:0 atIndex:3];
-            [enc setBytes:&cmp length:sizeof(cmp) atIndex:4];
-            decon_bind_apply(eng, enc, &decon, src_w, src_h, do_decon != 0u);
-            [enc dispatchThreads:MTLSizeMake(src_w, src_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        }
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
-            temporal_forget(eng);
-            return -5;
-        }
-        if (out_gpu_ms) {
-            *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
-        }
-        if (out_rgba) memcpy(out_rgba, [out_r contents], rgba_bytes);
-        if (out_alpha) memcpy(out_alpha, [out_a contents], pix_count);
-        return 0;
     }
 }
 
-uint64_t rmbg_metal_peak_rss_bytes(void) {
-    struct rusage ru;
-    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
-#ifdef __APPLE__
-    return (uint64_t)ru.ru_maxrss;
-#else
-    return (uint64_t)ru.ru_maxrss * 1024ull;
-#endif
+bool rmbg_gpu_finish(RmbgGpu *g, const RmbgRead *reads, int read_count, float *out_gpu_ms, char *err, size_t err_cap) {
+    @autoreleasepool {
+        end_encoding(g);
+        id<MTLCommandBuffer> cb = g->commands;
+        g->commands = nil;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            set_err(err, err_cap, [cb error] ? [[cb error] localizedDescription] : @"GPU execution failed");
+            return false;
+        }
+        if (out_gpu_ms) *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
+        for (int i = 0; i < read_count; i++) memcpy(reads[i].to, [g->bufs[reads[i].buf] contents], reads[i].bytes);
+        return true;
+    }
 }
