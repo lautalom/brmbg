@@ -1,6 +1,6 @@
 # Benchmarks
 
-All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`).
+All measurements ran on 2026-12-30 on the same test set and model (`isnet-general-use`). Everything outside [v2](#v2-unreleased) describes v0.1.0.
 
 ![Visual comparison of rembg CPU, brmbg cutouts, studio bokeh plus color decontamination, and 10x amplified alpha error](bench/results/showcase_contact_sheet.png)
 
@@ -101,14 +101,130 @@ Comparing v1 (8x8 block diff + bilateral refine) vs v2 (4x4 sub-block peak diff 
 
 v2 keeps the default quality-oriented thresholds (`--motion-thresh 0.045 --edge-thresh 0.065 --cut-thresh 0.15 --keyframe-interval 15`). Raise `--cut-thresh` for a higher skip ratio when speed matters more than worst-case fast-motion IoU.
 
+## v2 (unreleased)
+
+Measured on 2026-12-30, one run per figure, on the Radeon 890M unless a row says otherwise. Raw Linux log: [bench/results/rmbg_blood_linux_v2.jsonl](bench/results/rmbg_blood_linux_v2.jsonl).
+
+v0.1.0 was rerun the same evening for the speed comparison. Both versions were faster than in the tables above; the cause was not investigated.
+
+| 300-frame 1080p clip, no encode | v0.1.0 | v2 |
+| --- | ---: | ---: |
+| Full | 6.88 FPS | 6.82 FPS |
+| `--delta-skip` | 9.96 FPS | 10.79 FPS |
+| Keyframes / skipped | 196 / 104 | 163 / 137 |
+
+The v2 binary is 1,821,168 bytes (v0.1.0: 1,210,864). Cold start was 175-192 ms and the single-photo median 144-150 ms. Peak RSS for the full bench run was 170 MiB. PNG cutouts of the five photos are byte-identical to v0.1.0 when no v2 options are used.
+
+### Apple M6
+
+Same clip, decoded and encoded to H.264 MP4 on a solid background, so these are not comparable with the no-encode table above.
+
+| 300-frame 1080p clip, H.264 output | v0.1.0 | v2 |
+| --- | ---: | ---: |
+| Full | 11.65 FPS | 11.21 FPS |
+| `--delta-skip` | 16.90 FPS | 17.54 FPS |
+| Keyframes / skipped | 196 / 104 | 163 / 137 |
+
+The v2 binary is 1,251,970 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
+
+Largest difference between Linux and Mac masks, in 8-bit levels:
+
+| Mode | Input | Max difference |
+| --- | --- | ---: |
+| Default | 5 photos | 1 |
+| `--refine-edges` | 5 photos | 10 |
+| Full, `--delta-skip` | first 60 video frames | 1 |
+| `--smooth` | first 60 video frames | 16 |
+| `--delta-skip --smooth --refine-edges --feather 2` | first 60 video frames | 2 |
+
+At most 0.0001% of the pixels in any mask differ by more than 8 levels. `--smooth` rounds motion to whole pixels, so a vector that lands exactly between two pixels can go either way on a different compiler.
+
+`bench/check_video.sh` passes on the Mac. `bench/check_images.sh` needs ImageMagick, which that Mac does not have, so it ran on Linux with each `brmbg` call sent to the Mac; the six model-lookup cases were run there by hand.
+
+### Delta-skip quality
+
+IoU of each `--delta-skip` mask against the same version's full-inference mask, from `bench/temporal_quality.py`. The thresholds were tuned on the bench clip and on synthetic clips made from the bench photos. The other two clips were not used for tuning: 120 frames each at 1280x720, from 20 s into [Geese at Horse Pond](https://commons.wikimedia.org/wiki/File:Geese_at_Horse_Pond,_Park_Road,_Little_Easton,_Essex,_England_02.webm) and 1 s into [Man Interacts With Ted Jonsson Sculpture](https://commons.wikimedia.org/wiki/File:Man_Interacts_With_Ted_Jonsson_Sculpture_On_Lea_Hill_Campus.ogv).
+
+| Clip | Version | Mean IoU | 5th percentile | Min | Keyframes / skipped |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Bench clip | v0.1.0 (from the table above) | 0.959 | 0.770 | 0.111 | 196 / 104 |
+| Bench clip | v2 | 0.983 | 0.941 | 0.640 | 163 / 137 |
+| Geese | v0.1.0 | 0.906 | 0.256 | 0.216 | 10 / 110 |
+| Geese | v2 | 0.992 | 0.980 | 0.972 | 56 / 64 |
+| Sculpture (dark) | v0.1.0 | 0.885 | 0.490 | 0.022 | 54 / 66 |
+| Sculpture (dark) | v2 | 0.977 | 0.795 | 0.564 | 100 / 20 |
+
+v2 is more accurate on all three and slower than v0.1.0 on the last two, because it uses more keyframes there. On the dark clip it is only slightly faster than full mode. On the bench clip, the frames that still score low are ones where the full-inference mask itself changes sharply between neighboring frames.
+
+`--smooth` cut mask flicker on the bench clip from 14.4% to 3.0% of still edge pixels jumping by more than 32 levels between frames (full mode, measured before the v2 branches were merged).
+
+### Video formats
+
+The 10 s 1080p bench clip with a transparent background:
+
+| Codec | Bytes | Encoder speed alone |
+| --- | ---: | ---: |
+| `qtrle` | 1,337,219,819 | 50 FPS |
+| ProRes 4444 | 451,719,438 | 35 FPS |
+| VP9 with alpha | 6,625,378 | 49 FPS |
+
+### Edge refinement
+
+`bench/edge_quality.py` runs the GPU kernels on synthetic mattes with known alpha (12 scenes, 4096x3072). Values are mean absolute error in the edge band, in 8-bit levels.
+
+| Blur added to the 1024x1024 mask | Default | `--refine-edges` |
+| --- | ---: | ---: |
+| None | 27.05 | 12.83 |
+| Sigma 1 | 47.61 | 26.47 |
+| Sigma 2 | 62.47 | 44.39 |
+
+Real photos gain less. Window frames in `04_busy_street.jpg` and earrings in `01_portrait_hair.jpg` get sharper, the hairline in `01_portrait_hair.jpg` does not visibly change, and the bird and post in `05_highres_4k.jpg` get a jagged fringe. The added GPU time was 0.7-4.2 ms per photo, within run-to-run noise, plus 40 MiB of GPU memory.
+
+### Decontamination
+
+`bench/decontaminate_quality.py` runs the GPU kernels on 12 synthetic scenes with a known foreground color. Values are the mean absolute color error at soft pixels, in 8-bit levels. The kernel's constants were tuned on these scenes and the bench photos.
+
+| Alpha given to the kernel | No decontamination | v0.1.0 | v2 |
+| --- | ---: | ---: | ---: |
+| True alpha | 54.6 | 36.6 | 5.7 |
+| Reduced to 1024x1024 and blurred, like the model's mask | 48.4 | 44.6 | 9.4 |
+
+On the bench photos, a stray hair in `01_portrait_hair.jpg` loses the orange of the wall behind it, and the green fringe on the mane in `03_pet.jpg` shrinks but does not go away, because the mask keeps some of that grass as solid. Two spots get worse: the lit side of the post in `05_highres_4k.jpg` turns darker, and a faint poster in the half-transparent building in `04_busy_street.jpg` is washed out. In a clip with fast motion, still pixels vary more between frames (mean 1.28 levels against 0.69). It adds about 0.65 ms per 1080p frame and 2.7 ms at 4K on the Radeon 890M.
+
+### Zoom
+
+Cutouts of the portrait, car and lion pasted onto four backgrounds, 12 images per size. Boundary error is the mean absolute alpha error within 8 px of the true edge. The true masks came from this same model at full size, which favors it.
+
+| Subject box, share of frame | Without `--zoom` | With `--zoom` | Second pass used |
+| --- | ---: | ---: | ---: |
+| 2% | 29.2% | 27.6% | 3 of 12 |
+| 5% | 23.3% | 19.9% | 8 of 12 |
+| 10% | 20.0% | 16.1% | 10 of 12 |
+| 25% | 18.4% | 18.4% | 0 of 12 |
+
+The lion at 10% got worse on some backgrounds. On `05_highres_4k.jpg` zoom removes the post and keeps the bird; GPU time went from 183 to 288 ms on the Radeon 890M and from 88 to 168 ms on the M6.
+
+### Output size
+
+With `--bg '#ffffff'`, in bytes:
+
+| Photo | PNG | WebP | JPEG (quality 92) |
+| --- | ---: | ---: | ---: |
+| `01_portrait_hair.jpg` | 4,425,292 | 3,415,178 | 1,037,526 |
+| `02_product.jpg` | 215,747 | 171,052 | 66,705 |
+| `03_pet.jpg` | 1,146,187 | 833,604 | 284,070 |
+| `04_busy_street.jpg` | 2,539,740 | 2,266,612 | 736,912 |
+| `05_highres_4k.jpg` | 175,661 | 113,224 | 372,259 |
+
 ## Checks and zero-network proof
 
 1. `blood check`: `ok: check` (macOS and Linux).
 2. `blood lint`: `ok: 0 lint findings` (macOS and Linux).
-3. `blood test`: `31/31` passed on macOS Metal and `31/31` passed on Linux Radeon 890M Vulkan (24 core, 3 GPU backend, 4 CLI).
-4. `package.blood` capabilities omit `.Net` across all three packages:
+3. `blood test`: `76/76` passed on macOS Metal and on Linux Radeon 890M Vulkan.
+4. `package.blood` capabilities omit `.Net` across all four packages:
    - `pkg/rmbg_core/package.blood`: `caps: []`, `test_caps: []`, `Dep { name: "image", source: .Blood, caps: [] }`
    - `pkg/rmbg_metal/package.blood`: `caps: []`, `test_caps: []`, `ffi: Ffi { symbols: ["rmbg_metal_*"], ... }`
+   - `pkg/rmbg_matting/package.blood`: `caps: []`, `test_caps: []`
    - `pkg/rmbg_cli/package.blood`: `caps: [.Fs, .Stdio, .Env, .Process, .Clock]`, `Dep { name: "rmbg.metal", caps: [], allow_ffi: true }`
 5. macOS `otool -L ./brmbg` links only `Metal.framework`, `Foundation.framework`, `libSystem.B.dylib`, `CoreFoundation.framework`, and `libobjc.A.dylib`.
 6. Linux `ldd ./brmbg` links only `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`. (`libvulkan.so.1` is loaded at runtime with `dlopen`.)

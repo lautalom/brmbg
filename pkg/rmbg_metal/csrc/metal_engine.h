@@ -12,6 +12,10 @@ typedef struct RmbgMetalEngine RmbgMetalEngine;
 
 // Bit flags for rmbg_metal_infer / rmbg_metal_video_delta_refine `effect_flags`.
 #define RMBG_EFFECT_DECONTAMINATE (1u << 0)
+#define RMBG_EFFECT_REFINE_EDGES  (1u << 1)
+// rmbg_metal_infer only: out_alpha holds the matte on entry. The model is not run; blur,
+// feather, decontaminate and the composite are applied to that matte.
+#define RMBG_EFFECT_SUPPLIED_MASK (1u << 2)
 
 // Background modes for `bg_mode`.
 #define RMBG_BG_TRANSPARENT 0u
@@ -60,13 +64,21 @@ int32_t rmbg_metal_infer(
     float *out_gpu_ms
 );
 
+// Temporal alpha filter for video. cut_thresh > 0 enables it for later infer and
+// delta_refine calls and forgets the previous frame; 0 disables it.
+int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh);
+
+// Estimates motion to the last keyframe. out_stats4 = mean motion-compensated
+// residual, residual on matte-edge blocks, badly matched / foreground blocks,
+// mid-alpha share of the warped matte.
+// delta_refine must follow a video_diff on the same frame.
 int32_t rmbg_metal_video_diff(
     uint64_t handle,
     const uint8_t *src_pixels,
     uint32_t src_w,
     uint32_t src_h,
     uint32_t src_ch,
-    float *out_stats3,
+    float *out_stats4,
     float *out_gpu_ms
 );
 

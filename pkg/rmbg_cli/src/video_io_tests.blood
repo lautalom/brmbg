@@ -1,0 +1,102 @@
+namespace rmbg.cli
+
+// The pipes to ffmpeg, with small shell scripts in its place.
+
+priv fn script(text: str) -> std.sys.Command {
+    make_cmd("sh", ["-c", text.clone()])
+}
+
+// Runs `source` for frames of 4 bytes and collects them.
+priv fn collect(source: str, mut got: Vec<u8>) -> std.Result<u64, CliError> needs { std.sys.Process } {
+    try {
+        let dec = Decoder.spawn(script(source))?
+        each_frame(move dec, 4, { _, frame =>
+            for b in frame { got.push(b) }
+            .Ok(())
+        })?
+    }
+}
+
+priv fn message_of(run: std.Result<u64, CliError>) -> str {
+    match run {
+        .Ok(count) => "$count frames"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "frames survive any split of the pipe" {
+    provide { std.sys.Host } {
+        let got: Vec<u8> = []
+        let run = collect("printf ab; sleep 0.05; printf cdefgh; sleep 0.05; printf ijkl", mut got)
+        assert message_of(run) == "3 frames"
+        assert got == b"abcdefghijkl"
+    }
+}
+
+test "a decoder that ends badly is an error" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [
+            ("printf abcd; echo torn >&2; exit 3", "ffmpeg decoder failed (exit code 3)\ntorn"),
+            ("printf abcdef", "ffmpeg decode ended inside a frame"),
+            ("printf abcdef; echo torn >&2; exit 3", "ffmpeg decode ended inside a frame: ffmpeg decoder failed (exit code 3)\ntorn"),
+            ("printf abcd; echo 'File ended prematurely' >&2", "ffmpeg decoder reported a damaged input\nFile ended prematurely"),
+            ("exit 0", "no video frames decoded"),
+        ]
+        for pair in cases {
+            let (source, want) = pair
+            let got: Vec<u8> = []
+            assert message_of(collect(source, mut got)) == want
+        }
+    }
+}
+
+test "a failed step stops an endless decoder" {
+    provide { std.sys.Host } {
+        let dec = Decoder.spawn(script("yes"))?
+        let run = try {
+            each_frame(move dec, 4, { index, _ => try { if (index == 2) { fail CliError { message: "step $index" } } } })?
+        }
+        assert message_of(run) == "step 2"
+    }
+}
+
+// Writes `frame` to `sink` and settles it.
+priv fn write_once(sink: str, frame: [u8]) -> str needs { std.sys.Process } {
+    message_of(try {
+        let enc = Encoder.spawn(script(sink))?
+        let run = try {
+            enc.write(frame)?
+            1u64
+        }
+        enc.settle(move run)?
+    })
+}
+
+test "an encoder reports its own failure" {
+    provide { std.sys.Host } {
+        // Larger than a pipe holds, so a sink that does not read cannot take it.
+        let frame = Vec.filled<u8>(4000000, 0)
+        assert write_once("exec 0<&-; echo full >&2; exit 5", frame.view_of()) == "ffmpeg encoder write failed: ffmpeg encoder failed (exit code 5)\nfull"
+        assert write_once("cat >/dev/null; echo late >&2; exit 6", frame.view_of()) == "ffmpeg encoder failed (exit code 6)\nlate"
+        assert write_once("cat >/dev/null", frame.view_of()) == "1 frames"
+        // A failure elsewhere stops the encoder without waiting for it.
+        let idle = Encoder.spawn(script("cat >/dev/null; sleep 30"))?
+        assert message_of(try { idle.settle(.Err(CliError { message: "gpu" }))? }) == "gpu"
+    }
+}
+
+test "ffmpeg arguments keep paths plain files" {
+    let vp = VideoProbe {
+        w: 320, h: 240, fps_str: "30/1", sar: "", color_space: "", color_primaries: "", color_transfer: "", audio: ["aac"],
+    }
+    let dec = std.text.join(decoder_args(vp, "-in:1.mp4", 9), " ")
+    assert dec.contains("-protocol_whitelist file -i file:-in:1.mp4 -map 0:v:0")
+    assert dec.contains("-frames:v 9")
+    assert !std.text.join(decoder_args(vp, "a.mp4", 0), " ").contains("-frames:v")
+    let target = VideoTarget { path: "-o.mov", container: "mov", codec: "prores", transparent: true }
+    let enc = encoder_args(vp, target, "-in:1.mp4", 9)
+    assert enc[enc.len() - 1] == "file:-o.mov"
+    let line = std.text.join(enc, " ")
+    assert line.contains("-t 0.300000 -protocol_whitelist file -i file:-in:1.mp4")
+    assert line.contains("-map 1:a:0 -c:a:0 copy")
+}

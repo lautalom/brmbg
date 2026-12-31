@@ -1,0 +1,112 @@
+namespace rmbg.cli
+
+@derive(Show)
+struct CliError {
+    message: str
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_video_path(path: str) -> bool {
+    let lp = lower_ascii(path)
+    lp.ends_with(".mp4") || lp.ends_with(".m4v") || lp.ends_with(".mov") || lp.ends_with(".webm") || lp.ends_with(".mkv") || lp.ends_with(".avi")
+}
+
+priv fn is_image_name(name: str) -> bool {
+    let ln = lower_ascii(name)
+    ln.ends_with(".jpg") || ln.ends_with(".jpeg") || ln.ends_with(".png") || ln.ends_with(".webp")
+}
+
+priv fn stem_of(name: str) -> str {
+    let i = name.len()
+    while (i > 0) {
+        i -= 1
+        if (name.byte(i) == 46) {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+// Six digits keeps frame names sorted for videos up to a million frames.
+priv fn frame_name(index: u64) -> str {
+    "frame_${pad6_u64(index)}.png"
+}
+
+priv fn pad6_u64(n: u64) -> str {
+    let digits = "$n"
+    let out = digits
+    while (out.len() < 6) {
+        out = "0$out"
+    }
+    out
+}
+
+priv fn write_out_line(s: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "stdout write failed" }
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to create dir: $path" }
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let dir = try { std.path.parent(path)? } catch {
+        std.NotFound => "/"
+    }
+    if (dir.is_empty()) { "." } else { dir }
+}
+
+// Identity of the file a path leads to, or None when there is nothing there.
+priv fn file_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some("${st.dev}:${st.inode}:${st.inode_hi}")
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+// Identity of where a path leads, whether or not anything is there yet: the nearest folder that
+// exists, and the names below it.
+priv fn place_key(path: str) -> str needs { std.sys.Fs } {
+    // ".." after a link cannot be resolved by spelling alone, so leave it to the system.
+    let at = if (path.contains("..")) { path.clone() } else { std.path.normalize(path) }
+    let below = ""
+    loop {
+        if file_key(at) is .Some(k) { return "$k$below" }
+        let name = if std.path.file_name_view(at) is .Some(n) { n.clone() } else { return "$at$below" }
+        below = "/$name$below"
+        let up = parent_dir(at)
+        if (up == at) { return "$at$below" }
+        at = up
+    }
+}

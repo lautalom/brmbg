@@ -1,0 +1,81 @@
+namespace rmbg.matting
+
+// Limits on reusing the last keyframe's matte. The first three are residuals left after motion
+// compensation: a frame that only moved scores low, one with new or deformed content scores
+// high. A matte that is largely mid-grey is one the model was unsure of, and is not worth reusing.
+@derive(Copy)
+pub struct ReuseLimits {
+    motion: f32
+    edge: f32
+    cut: f32
+    uncertain: f32
+    interval: u64
+}
+
+pub struct VideoOptions {
+    bg: rmbg.core.Background
+    fx: rmbg.metal.Effects
+    want: rmbg.metal.Want
+    // None runs the model on every frame.
+    reuse: Option<ReuseLimits>
+    // Smooths alpha over time up to this residual. 0 is off.
+    smooth_cut: f32
+}
+
+@derive(Copy)
+pub struct VideoStats {
+    frames: u64
+    keyframes: u64
+    skipped: u64
+    gpu_ms: f64
+}
+
+// One video, frame after frame. Decides for each whether to run the model.
+pub struct VideoMatteSession {
+    priv opts: VideoOptions
+    priv w: u32
+    priv h: u32
+    // Frames since the last keyframe, counting the current one.
+    priv age: u64
+    priv stats: VideoStats
+}
+
+priv fn can_reuse(limits: ReuseLimits, age: u64, d: rmbg.metal.DiffStats) -> bool {
+    let finite = std.f32.is_finite(d.mean_residual) && std.f32.is_finite(d.edge_residual)
+        && std.f32.is_finite(d.bad_fraction) && std.f32.is_finite(d.uncertain_fraction)
+    finite && age < limits.interval && d.mean_residual < limits.cut && d.bad_fraction <= limits.motion
+        && d.edge_residual <= limits.edge && d.uncertain_fraction <= limits.uncertain
+}
+
+pub fn VideoMatteSession.start(w: u32, h: u32, move opts: VideoOptions) -> VideoMatteSession needs { rmbg.metal.Engine } fails { rmbg.metal.MetalError } {
+    rmbg.metal.Engine.start_video(opts.smooth_cut)?
+    VideoMatteSession { opts, w, h, age: 0, stats: VideoStats { frames: 0, keyframes: 0, skipped: 0, gpu_ms: 0.0 } }
+}
+
+// `rgb` is the next frame. Fills `out` with what VideoOptions.want asks for.
+pub fn VideoMatteSession.process_frame(mut s: VideoMatteSession, rgb: [u8], mut out: rmbg.metal.Output) needs { rmbg.metal.Engine } fails { rmbg.metal.MetalError } {
+    let frame = rmbg.metal.Frame { pixels: rgb, w: s.w, h: s.h, channels: 3 }
+    let reuse = false
+    if s.opts.reuse is .Some(limits) {
+        if s.stats.frames > 0 {
+            s.age += 1
+            let d = rmbg.metal.Engine.diff(frame)?
+            s.stats.gpu_ms += d.gpu_ms.to_f64()
+            reuse = can_reuse(limits, s.age, d)
+        }
+    }
+    if reuse {
+        rmbg.metal.Engine.refine(frame, s.opts.bg, s.opts.fx, s.opts.want, mut out)?
+        s.stats.skipped += 1
+    } else {
+        rmbg.metal.Engine.infer(frame, s.opts.bg, s.opts.fx, s.opts.want, s.opts.reuse.is_some(), mut out)?
+        s.stats.keyframes += 1
+        s.age = 0
+    }
+    s.stats.gpu_ms += out.gpu_ms.to_f64()
+    s.stats.frames += 1
+}
+
+pub fn VideoMatteSession.stats(s: view VideoMatteSession) -> VideoStats {
+    s.stats
+}

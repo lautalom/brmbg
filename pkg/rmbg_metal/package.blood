@@ -3,16 +3,19 @@ Package {
     version: "0.1.0"
     caps: []
     test_caps: []
+    deps: [
+        Dep { name: "rmbg.core", caps: [] }
+    ]
     ffi: Ffi {
         symbols: ["rmbg_metal_*"]
         macos: Link {
-            c_sources: ["csrc/metal_engine.m"]
+            c_sources: ["csrc/engine_core.c", "csrc/metal_engine.m"]
             include_dirs: ["csrc"]
             c_flags: ["-O3", "-fobjc-arc"]
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["csrc/vulkan_engine.c"]
+            c_sources: ["csrc/engine_core.c", "csrc/vulkan_engine.c"]
             include_dirs: ["csrc"]
             c_flags: ["-O3"]
         }

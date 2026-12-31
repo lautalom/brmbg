@@ -1,73 +1,346 @@
 namespace rmbg.cli
 
-test "parse_args handles studio flags and thresholds" {
-    let args: Vec<str> = [
-        "--model", "w.rmbg",
-        "--in", "a.jpg",
-        "--out", "b.png",
-        "--bg", "blur:14",
-        "--feather", "3",
-        "--decontaminate",
-        "--delta-skip",
-        "--stats",
-        "--cut-thresh", "0.2",
-        "--keyframe-interval", "24",
-    ]
-    let cfg = parse_args(args)?
-    assert cfg.model_path == "w.rmbg"
-    assert cfg.in_path == "a.jpg"
-    assert cfg.out_path == "b.png"
-    assert cfg.bg_arg == "blur:14"
-    assert cfg.feather == 3u32
-    assert cfg.decontaminate
-    assert cfg.delta_skip
-    assert cfg.stats
-    assert cfg.keyframe_interval == 24u64
-    assert cfg.cut_thresh > 0.19 && cfg.cut_thresh < 0.21
-}
-
-test "parse_args rejects missing flag value" {
-    let args: Vec<str> = ["--model"]
-    let rejected = try {
+priv fn flag_error(args: [str]) -> str {
+    try {
         let _ = parse_args(args)?
-        false
+        ""
     } catch {
-        CliError { .. } => true
+        CliError { message } => message
     }
-    assert rejected
 }
 
-test "parse_hex_rgb and parse_blur_radius" {
-    assert parse_hex_rgb("#00FF00")? == 0x00FF00u32
-    assert parse_hex_rgb("#1a2B3c")? == 0x1A2B3Cu32
-    let bad_hex = try {
-        let _ = parse_hex_rgb("00FF00")?
-        false
+// Why a command line is refused, or "" when it is accepted.
+priv fn refusal(args: [str]) -> str needs { std.sys.Fs } {
+    try {
+        let _ = plan_run(args)?
+        ""
     } catch {
-        CliError { .. } => true
+        CliError { message } => message
     }
-    assert bad_hex
-    assert parse_blur_radius("blur:14")? == 14u32
-    let bad_blur = try {
-        let _ = parse_blur_radius("blur:0")?
-        false
-    } catch {
-        CliError { .. } => true
+}
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_dir(path))?
+    std.sys.Fs.write(path, std.bytes.of_str("not an image"))?
+}
+
+test "parse_args reads flags into typed values" {
+    let f = parse_args([
+        "--model", "w.rmbg", "--in", "a.jpg", "--out", "b.png", "--bg", "BLUR:14", "--feather", "3", "--decontaminate",
+        "--refine-edges", "--delta-skip", "--stats", "--cut-thresh", "0.2", "--uncertain-thresh", "0.4",
+        "--keyframe-interval", "24", "--codec", "ProRes", "--region", "-5,0,10,20",
+    ])?
+    assert f.model_path == "w.rmbg" && f.in_path == "a.jpg" && f.out_path == "b.png"
+    assert f.bg is .Blur { radius } && radius == 14u32
+    assert f.fx.feather == 3u32 && f.fx.decontaminate && f.fx.refine_edges
+    assert f.delta_skip && f.stats && f.codec == "prores"
+    assert f.limits.interval == 24u64
+    assert f.limits.cut > 0.19 && f.limits.cut < 0.21
+    assert f.limits.uncertain > 0.39 && f.limits.uncertain < 0.41
+    assert f.area == .Some(rmbg.matting.Region { x: -5, y: 0, w: 10, h: 20 })
+}
+
+test "parse_args defaults" {
+    let f = parse_args([])?
+    assert f.bg is .Transparent
+    assert !f.smooth && !f.zoom && !f.fx.refine_edges && f.area.is_none()
+    assert f.limits.interval == 8u64 && f.limits.cut > 0.059 && f.limits.cut < 0.061
+    assert f.format.is_none() && f.quality.is_none() && f.codec == "auto" && !has_product_flags(f)
+}
+
+test "every flag with a value reports when it is missing" {
+    for flag in [
+        "--model", "--in", "--out", "--bg", "--feather", "--raw-alpha", "--raw-alpha-dir", "--motion-thresh", "--edge-thresh",
+        "--cut-thresh", "--uncertain-thresh", "--keyframe-interval", "--bench-dir", "--bench-video", "--video-frames",
+        "--format", "--quality", "--pad", "--canvas", "--shadow-opacity", "--codec", "--region",
+    ] {
+        assert flag_error([flag.clone()]) == "missing value for $flag"
     }
-    assert bad_blur
+    assert flag_error(["--nope"]) == "unknown argument: --nope"
+}
+
+test "values out of range are refused" {
+    for bad in ["nan", "-0.1", "inf", "1e40"] {
+        assert flag_error(["--motion-thresh", bad.clone()]) != ""
+        assert flag_error(["--cut-thresh", bad.clone()]) != ""
+    }
+    assert flag_error(["--motion-thresh", "0", "--edge-thresh", "2.5", "--feather", "256"]) == ""
+    let bad: Vec<(str, str)> = [
+        ("--feather", "257"), ("--feather", "4294967296"), ("--codec", "av1"), ("--format", "gif"),
+        ("--quality", "0"), ("--quality", "101"), ("--quality", "high"),
+        ("--pad", "-1"), ("--pad", "101%"), ("--canvas", "800"), ("--canvas", "0x5"), ("--canvas", "16384x16384"),
+        ("--shadow-opacity", "2"), ("--shadow-opacity", "0"), ("--region", "1,2,3"), ("--region", "0,0,0,4"),
+        ("--bg", "#12345"), ("--bg", "#12345g"), ("--bg", "blur:0"), ("--bg", "blur:65"), ("--bg", "blur:"),
+    ]
+    for pair in bad {
+        let (flag, val) = pair
+        assert flag_error([flag.clone(), val.clone()]) != ""
+    }
+}
+
+test "background syntax" {
+    assert parse_bg("#1a2B3c")? is .Solid { r, g, b } && r == 0x1Au8 && g == 0x2Bu8 && b == 0x3Cu8
+    assert parse_bg("")? is .Transparent
+    assert parse_bg("Transparent")? is .Transparent
+    assert parse_bg("Photos/Bg.PNG")? is .File { path } && path == "Photos/Bg.PNG"
 }
 
 test "path helpers" {
     assert is_video_path("clip.MP4")
     assert is_video_path("out.mov")
+    assert is_video_path("clip.m4v")
     assert !is_video_path("photo.jpg")
     assert is_image_name("PHOTO.JPEG")
     assert is_image_name("mask.png")
     assert !is_image_name("clip.mp4")
     assert stem_of("01_portrait_hair.jpg") == "01_portrait_hair"
     assert stem_of("noext") == "noext"
-    assert pad3_u64(0u64) == "000"
-    assert pad3_u64(9u64) == "009"
-    assert pad3_u64(42u64) == "042"
-    assert pad3_u64(150u64) == "150"
+    assert pad6_u64(0u64) == "000000"
+    assert pad6_u64(9u64) == "000009"
+    assert pad6_u64(42u64) == "000042"
+    assert pad6_u64(150u64) == "000150"
+    assert pad6_u64(1234567u64) == "1234567"
+}
+
+test "batch output names only disambiguate colliding inputs" {
+    let names: Vec<str> = ["A.JPG", "a.jpg", "a.png", "a_jpg.webp", "b.jpeg"]
+    let out = plan_output_names(names.view_of(), "png")
+    let want: Vec<str> = ["A_jpg.png", "a_jpg_2.png", "a_png.png", "a_jpg.png", "b.png"]
+    // a_jpg.webp keeps its name, so the colliding a.jpg pair must avoid it.
+    assert out[3] == "a_jpg.png"
+    assert out[0] == "A_jpg_2.png" && out[1] == "a_jpg_3.png" && out[2] == want[2] && out[4] == want[4]
+    for i in 0u64..out.len() {
+        for j in 0u64..i {
+            assert lower_ascii(out[i]) != lower_ascii(out[j])
+        }
+    }
+    let pair: Vec<str> = ["a.jpg", "a.png"]
+    let w = plan_output_names(pair.view_of(), "webp")
+    assert w[0] == "a_jpg.webp" && w[1] == "a_png.webp"
+}
+
+test "product flags become one layout" {
+    let f = parse_args(["--trim", "--pad", "5%", "--canvas", "800X600", "--shadow"])?
+    assert plan_product(f)? is .Some(p)
+        && p.trim && p.pad == 5u32 && p.pad_percent && p.canvas_w == 800u32 && p.canvas_h == 600u32
+        && p.shadow_opacity > 0.3 && p.shadow_opacity < 0.4
+    // --shadow after --shadow-opacity keeps the opacity.
+    let g = parse_args(["--shadow-opacity", "0.5", "--shadow"])?
+    assert plan_product(g)? is .Some(p) && p.shadow_opacity == 0.5
+    assert plan_product(parse_args([])?)?.is_none()
+}
+
+test "model search order" {
+    let all = model_candidates(.Some("/e/m.rmbg"), .Some("/opt/bin/brmbg"), .Some("/x"), .Some("/home/u"))
+    assert all.len() == 3u64
+    assert all[0] == "/e/m.rmbg"
+    assert all[1] == "/opt/bin/isnet-general-use.fp16.rmbg"
+    assert all[2] == "/x/brmbg/isnet-general-use.fp16.rmbg"
+    let fallback = model_candidates(.None, .None, .Some("relative"), .Some("/home/u"))
+    assert fallback.len() == 1u64
+    assert fallback[0] == "/home/u/.local/share/brmbg/isnet-general-use.fp16.rmbg"
+}
+
+test "image format selection by flag and extension" {
+    assert output_format(.None, "a.WEBP") == ImageFormat.Webp
+    assert output_format(.None, "a.JPG") == ImageFormat.Jpeg
+    assert output_format(.None, "d.v2/a.Jpeg") == ImageFormat.Jpeg
+    assert output_format(.None, "a.png") == ImageFormat.Png
+    assert output_format(.None, "noext") == ImageFormat.Png
+    assert output_format(.None, "-") == ImageFormat.Png
+    assert output_format(.Some(ImageFormat.Webp), "-") == ImageFormat.Webp
+    assert parse_format("JPEG")? == ImageFormat.Jpeg
+    assert has_unknown_extension("a.bmp")
+    assert has_unknown_extension("x/a.TIFF")
+    assert !has_unknown_extension("a.jpg")
+    assert !has_unknown_extension("d.v2/noext")
+    assert !has_unknown_extension("./.hidden")
+    assert !has_unknown_extension("a.")
+    assert !has_unknown_extension("")
+}
+
+test "image command lines that work" {
+    provide { std.sys.MemFs } {
+        let good: Vec<Vec<str>> = [
+            ["--out", "a.jpg", "--bg", "#ffffff"],
+            ["--out", "a.JPEG", "--bg", "blur:4", "--quality", "1"],
+            ["--out", "a.jpg", "--format", "jpeg", "--bg", "#ffffff", "--quality", "100"],
+            ["--out", "-", "--format", "jpg", "--bg", "#000000"],
+            ["--out", "a.tmp", "--format", "png"],
+            ["--out", "a.png", "--raw-alpha", "m.webp"],
+            ["--out", "a.png", "--bg", "blur:4", "--trim"],
+        ]
+        for args in good {
+            let line = args.clone()
+            line.push("--in")
+            line.push("p.jpg")
+            assert refusal(line.view_of()) == ""
+        }
+        let plan = plan_run(["--in", "p.jpg", "--out", "o.png", "--raw-alpha", "m.png", "--zoom", "--stats"])?
+        assert plan.stats
+        assert plan.action is .Images { images } && !images.batch && images.jobs.len() == 1u64 && images.options.want_alpha
+            && images.jobs[0].alpha_path == "m.png" && images.options.focus is .Zoom && images.format == ImageFormat.Png
+    }
+}
+
+test "command lines that cannot work say why" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("photos")?
+        let bad: Vec<(Vec<str>, str)> = [
+            (["--in", "p.jpg"], "missing required"),
+            (["--in", "p.jpg", "--out", "a.jpg"], "JPEG has no transparency"),
+            (["--in", "p.jpg", "--out", "a.jpg", "--bg", "TRANSPARENT"], "JPEG has no transparency"),
+            (["--in", "p.jpg", "--out", "-", "--format", "jpg"], "JPEG has no transparency"),
+            (["--in", "p.jpg", "--out", "a.png", "--format", "jpg", "--bg", "#ffffff"], "contradicts"),
+            (["--in", "p.jpg", "--out", "a.jpg", "--format", "png", "--bg", "#ffffff"], "contradicts"),
+            (["--in", "p.jpg", "--out", "a.png", "--quality", "90"], "JPEG output only"),
+            (["--in", "p.jpg", "--out", "a.bmp"], "unknown extension"),
+            (["--in", "p.jpg", "--out", "a.png", "--raw-alpha", "m.jpg"], "lossless mask"),
+            (["--in", "p.jpg", "--out", "a.png", "--raw-alpha", "-"], "needs a file path"),
+            (["--in", "p.jpg", "--out", "a.png", "--raw-alpha", "./a.png"], "same file"),
+            (["--in", "p.jpg", "--out", "a.png", "--bg", "blur:4", "--shadow"], "keeps the source frame"),
+            (["--in", "p.jpg", "--out", "a.png", "--canvas", "100x100", "--pad", "50"], "leaves no room"),
+            (["--in", "p.jpg", "--out", "a.png", "--zoom", "--region", "1,1,5,5"], "cannot be combined"),
+            (["--in", "p.jpg", "--out", "a.png", "--bg", "none.png"], "failed to read background"),
+            (["--in", "photos", "--out", "-"], "directory of inputs"),
+            (["--in", "photos", "--out", "x/cut", "--raw-alpha-dir", "x/./cut"], "same directory"),
+            (["--in", "c.mp4", "--out", "v.mov", "--quality", "90"], "not video"),
+            (["--in", "c.mp4", "--out", "v.mov", "--trim"], "not video"),
+            (["--in", "c.mp4", "--out", "v.mov", "--zoom"], "not video"),
+            (["--in", "c.mp4", "--out", "v.gif"], "unsupported video output"),
+            (["--in", "c.mp4", "--out", "v.mp4"], "cannot carry transparency"),
+            (["--in", "c.mp4", "--out", "v.mov", "--smooth", "--cut-thresh", "0"], "--smooth needs"),
+            (["--in", "c.mp4", "--out", "v.mov", "--bg", "none.png"], "failed to read background"),
+            (["--bench", "--quality", "90"], "--bench does not take"),
+            (["--bench", "--format", "jpg", "--bg", "#ffffff"], "--bench does not take"),
+            (["--bench", "--region", "1,1,5,5"], "not video or --bench"),
+        ]
+        let wrong: Vec<str> = []
+        for pair in bad {
+            let (args, why) = pair
+            if (!refusal(args.view_of()).contains(why)) { wrong.push("$why, got: ${refusal(args.view_of())}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        // Nothing was created on the way.
+        assert file_key("x").is_none() && file_key("v.mov").is_none()
+    }
+}
+
+test "a batch plan names its outputs and leaves folders to the runner" {
+    provide { std.sys.MemFs } {
+        for name in ["a.jpg", "a.png", "b.JPEG", "notes.txt"] { put("in/$name")? }
+        std.sys.Fs.make_dir_all("in/deeper.png")?
+        let plan = plan_run(["--in", "in", "--out", "out", "--format", "webp", "--raw-alpha-dir", "masks"])?
+        assert plan.action is .Images { images }
+            && images.batch && images.jobs.len() == 3u64
+            && images.jobs[0].out_path == "out/a_jpg.webp" && images.jobs[0].alpha_path == "masks/a_jpg.png"
+            && images.jobs[2].in_path == "in/b.JPEG" && images.jobs[2].out_path == "out/b.webp"
+            && images.folders == ["out", "masks"]
+        assert file_key("out").is_none() && file_key("masks").is_none()
+    }
+}
+
+test "no mode overwrites a file it reads" {
+    provide { std.sys.MemFs } {
+        for path in ["p.png", "clip.mov", "in/a.png", "in/b.png"] { put(path)? }
+        let art = rmbg.core.encode_png_rgba([1, 2, 3, 255], 1, 1)?
+        std.sys.Fs.write("bg.png", art)?
+        std.sys.Fs.make_dir_all("mattes")?
+        std.sys.Fs.write("mattes/frame_000004.png", art)?
+        let bad: Vec<Vec<str>> = [
+            ["--in", "p.png", "--out", "./p.png"],
+            ["--in", "p.png", "--out", "o.png", "--raw-alpha", "p.png"],
+            ["--in", "p.png", "--out", "bg.png", "--bg", "bg.png"],
+            ["--in", "in", "--out", "in"],
+            ["--in", "in", "--out", "out", "--raw-alpha-dir", "in"],
+            ["--in", "clip.mov", "--out", "clip.mov"],
+            ["--in", "clip.mov", "--out", "o.mov", "--bg", "mattes/frame_000004.png", "--raw-alpha-dir", "mattes"],
+        ]
+        for args in bad {
+            assert refusal(args.view_of()).starts_with("refusing to overwrite an input")
+        }
+        // Old mattes that are not being read may be replaced.
+        assert refusal(["--in", "clip.mov", "--out", "o.mov", "--bg", "bg.png", "--raw-alpha-dir", "mattes"]) == ""
+        // A background colour is not a file name, even when a file has that name.
+        put("#ffffff")?
+        assert refusal(["--in", "clip.mov", "--out", "o.mp4", "--bg", "#ffffff"]) == ""
+    }
+}
+
+test "a video plan carries its codec and thresholds" {
+    provide { std.sys.MemFs } {
+        let plan = plan_run(["--in", "c.mp4", "--out", "o.mov", "--delta-skip", "--smooth", "--video-frames", "9"])?
+        assert plan.action is .Video { video }
+            && video.target.codec == "prores" && video.target.transparent && video.max_frames == 9u64
+            && video.options.reuse.is_some() && video.options.smooth_cut > 0.05 && !video.options.want.alpha
+        let bench = plan_run(["--bench", "--bench-video", "c.mp4"])?
+        assert bench.action is .Bench { bench: b }
+            && b.video == "c.mp4" && !b.options.want.rgba && b.options.reuse.is_none() && b.options.smooth_cut == 0.0
+    }
+}
+
+test "video rate, rotation and aspect helpers" {
+    assert choose_fps("30/1", "30/1") == "30/1"
+    assert choose_fps("30000/1001", "30000/1001") == "30000/1001"
+    assert choose_fps("30/1", "22/1") == "30/1"
+    assert choose_fps("90000/1", "2997/100") == "2997/100"
+    assert choose_fps("1000/1", "0/0") == "30/1"
+    assert choose_fps("240/1", "240/1") == "240/1"
+    assert is_quarter_turn("90")
+    assert is_quarter_turn("-90")
+    assert is_quarter_turn("270")
+    assert !is_quarter_turn("180")
+    assert !is_quarter_turn("")
+    assert display_sar("4:3", false) == "4/3"
+    assert display_sar("4:3", true) == "3/4"
+    assert display_sar("1:1", true) == ""
+    assert display_sar("0:1", false) == ""
+    assert frames_seconds(9u64, "30/1") == "0.300000"
+    assert frames_seconds(100u64, "30000/1001") == "3.336666"
+    assert kv_get("width=320\nheight=240\n", "height") == "240"
+    assert kv_get("width=320\n", "rotation") == ""
+}
+
+test "codec selection by container and transparency" {
+    assert resolve_codec("auto", "mov", true)? == "prores"
+    assert resolve_codec("auto", "webm", true)? == "vp9"
+    assert resolve_codec("auto", "mkv", true)? == "vp9"
+    assert resolve_codec("auto", "mp4", false)? == "h264"
+    assert resolve_codec("auto", "mov", false)? == "h264"
+    assert resolve_codec("auto", "mkv", false)? == "h264"
+    assert resolve_codec("auto", "webm", false)? == "vp9"
+    assert resolve_codec("qtrle", "mov", true)? == "qtrle"
+    let cases: Vec<(str, str, bool)> = [
+        ("auto", "mp4", true),
+        ("auto", "avi", true),
+        ("h264", "mov", true),
+        ("h264", "webm", false),
+        ("prores", "webm", true),
+        ("prores", "mp4", false),
+        ("vp9", "mov", false),
+        ("qtrle", "avi", false),
+    ]
+    for c in cases {
+        let (codec, container, transparent) = c
+        let rejected = try {
+            let _ = resolve_codec(codec, container, transparent)?
+            false
+        } catch {
+            CliError { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "audio copy rules" {
+    assert audio_copies("aac", "mp4")
+    assert audio_copies("opus", "webm")
+    assert !audio_copies("aac", "webm")
+    assert audio_copies("pcm_s16le", "mov")
+    assert !audio_copies("pcm_s16le", "mp4")
+    assert !audio_copies("flac", "mov")
+    assert audio_copies("wmav2", "mkv")
+    let args: Vec<str> = []
+    push_audio_args(mut args, ["unknown", "aac"], "mp4")
+    assert std.text.join(args, " ") == "-map 1:a:1 -c:a:0 copy"
 }

@@ -2,6 +2,7 @@ Workspace {
     members: [
         "pkg/rmbg_core",
         "pkg/rmbg_metal",
+        "pkg/rmbg_matting",
         "pkg/rmbg_cli",
     ]
 }

@@ -1,0 +1,227 @@
+namespace rmbg.matting
+
+// Cuts the subject out of one decoded photo. No files and no printing: what the caller may want
+// to tell the user comes back in the Cutout.
+
+@derive(Copy)
+pub enum Focus {
+    Whole
+    // A second pass on the subject's surroundings when it is small in the frame.
+    Zoom
+    // Only the subject inside this rectangle.
+    Area { area: Region }
+}
+
+pub struct CutoutOptions {
+    bg: rmbg.core.Background
+    fx: rmbg.metal.Effects
+    focus: Focus
+    product: Option<rmbg.core.ProductOptions>
+    want_alpha: bool
+}
+
+pub struct Cutout {
+    image: rmbg.core.RgbaImage
+    // The matte at the photo's size, empty unless asked for.
+    alpha: Vec<u8>
+    // Only looked for when there are product options.
+    no_subject: bool
+    // What was left of the area, when part of it lay outside the photo.
+    clipped: Option<rmbg.core.Box>
+    // What --zoom did.
+    zoom_note: Option<str>
+    gpu_ms: f32
+    infer_ms: f64
+    compose_ms: f64
+}
+
+@derive(Show)
+pub enum CutoutError {
+    Engine { cause: rmbg.metal.MetalError }
+    Image { cause: rmbg.core.ImageError }
+    AreaOutside
+}
+
+// The composited photo before any product layout.
+priv struct Pass {
+    out: rmbg.metal.Output
+    clipped: Option<rmbg.core.Box>
+    zoom_note: Option<str>
+}
+
+priv fn frame_of(photo: view rmbg.core.RgbaImage) -> rmbg.metal.Frame {
+    rmbg.metal.Frame { pixels: photo.pixels.view_of(), w: photo.w, h: photo.h, channels: 4 }
+}
+
+priv fn infer(
+    photo: view rmbg.core.RgbaImage,
+    bg: view rmbg.core.Background,
+    fx: rmbg.metal.Effects,
+    want: rmbg.metal.Want,
+) -> rmbg.metal.Output needs { rmbg.metal.Engine } fails { CutoutError } {
+    let out = rmbg.metal.Output.new()
+    try { rmbg.metal.Engine.infer(frame_of(photo), bg, fx, want, false, mut out)? } catch {
+        e => fail CutoutError.Engine { cause: e }
+    }
+    out
+}
+
+priv fn composite(
+    photo: view rmbg.core.RgbaImage,
+    bg: view rmbg.core.Background,
+    fx: rmbg.metal.Effects,
+    want: rmbg.metal.Want,
+    matte: [u8],
+) -> rmbg.metal.Output needs { rmbg.metal.Engine } fails { CutoutError } {
+    let out = rmbg.metal.Output.new()
+    try { rmbg.metal.Engine.composite(frame_of(photo), bg, fx, want, matte, mut out)? } catch {
+        e => fail CutoutError.Engine { cause: e }
+    }
+    out
+}
+
+priv fn crop(rgba: [u8], w: u32, h: u32, b: rmbg.core.Box) -> rmbg.core.RgbaImage fails { CutoutError } {
+    try { rmbg.core.crop_rgba(rgba, w, h, b)? } catch {
+        e => fail CutoutError.Image { cause: e }
+    }
+}
+
+// The model's matte for one part of the photo, without feathering.
+priv fn crop_matte(photo: view rmbg.core.RgbaImage, part: rmbg.core.Box, refine_edges: bool) -> rmbg.metal.Output needs { rmbg.metal.Engine } fails { CutoutError } {
+    let piece = crop(photo.pixels.view_of(), photo.w, photo.h, part)?
+    let fx = rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges }
+    infer(piece, rmbg.core.Background.Transparent, fx, rmbg.metal.Want { rgba: false, alpha: true })?
+}
+
+// The model sees the area and a little around it; only the area is kept.
+priv fn area_pass(
+    photo: view rmbg.core.RgbaImage,
+    area: Region,
+    bg: view rmbg.core.Background,
+    fx: rmbg.metal.Effects,
+    want: rmbg.metal.Want,
+) -> Pass needs { rmbg.metal.Engine } fails { CutoutError } {
+    let Some(keep) = clip_region(area, photo.w, photo.h) else {
+        fail CutoutError.AreaOutside
+    }
+    let whole = keep.x.to_i64() == area.x && keep.y.to_i64() == area.y && keep.w.to_i64() == area.w && keep.h.to_i64() == area.h
+    let part = context_crop(keep, photo.w, photo.h)
+    let near = crop_matte(photo, part, fx.refine_edges)?
+    let matte = region_matte(photo.w, photo.h, part, keep, near.alpha.view_of())
+    let out = composite(photo, bg, fx, want, matte.view_of())?
+    out.gpu_ms += near.gpu_ms
+    // Feathering spreads the matte past the area; put the bare backdrop back out there.
+    if fx.feather > 0 {
+        let bare = rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges: fx.refine_edges }
+        let nothing = std.Vec.zeroed_u8(matte.len())
+        let backdrop = composite(photo, bg, bare, want, nothing.view_of())?
+        out.gpu_ms += backdrop.gpu_ms
+        copy_outside(mut out.rgba, backdrop.rgba.view_of(), photo.w, 4, keep)
+        copy_outside(mut out.alpha, nothing.view_of(), photo.w, 1, keep)
+    }
+    Pass { out, clipped: if whole { .None } else { .Some(keep) }, zoom_note: .None }
+}
+
+// When the subject is large enough or the second pass disagrees with the first, the result is
+// that of Focus.Whole.
+priv fn zoom_pass(
+    photo: view rmbg.core.RgbaImage,
+    bg: view rmbg.core.Background,
+    fx: rmbg.metal.Effects,
+    want: rmbg.metal.Want,
+) -> Pass needs { rmbg.metal.Engine } fails { CutoutError } {
+    // The subject is located on the unfeathered matte. Without feathering the first pass is
+    // already the finished result; with it, the matte is composited afterwards.
+    let direct = fx.feather == 0
+    let sharp = rmbg.metal.Effects { feather: 0, decontaminate: fx.decontaminate, refine_edges: fx.refine_edges }
+    let first = infer(photo, bg, sharp, rmbg.metal.Want { rgba: direct, alpha: true })?
+    let gpu_ms = first.gpu_ms
+    let zoomed: Option<Vec<u8>> = .None
+    let note = "skipped, no subject"
+    if subject_box(first.alpha.view_of(), photo.w, photo.h) is .Some(subject) {
+        note = "skipped, subject ${subject.w}x${subject.h} is large enough"
+        if zoom_crop(subject, photo.w, photo.h) is .Some(part) {
+            let near = crop_matte(photo, part, fx.refine_edges)?
+            gpu_ms += near.gpu_ms
+            if zoom_agrees(first.alpha.view_of(), photo.w, part, near.alpha.view_of()) {
+                zoomed = .Some(blend_zoom(photo.w, photo.h, part, subject, near.alpha.view_of()))
+                note = "applied"
+            } else {
+                note = "rejected, the second pass disagrees with the first"
+            }
+            note = "$note, crop ${part.w}x${part.h}+${part.x}+${part.y}"
+        }
+    }
+    let out = if zoomed is .Some(matte) {
+        composite(photo, bg, fx, want, matte.view_of())?
+    } else if direct {
+        first.gpu_ms = 0.0
+        first
+    } else {
+        composite(photo, bg, fx, want, first.alpha.view_of())?
+    }
+    out.gpu_ms += gpu_ms
+    Pass { out, clipped: .None, zoom_note: .Some(note) }
+}
+
+priv fn run_pass(
+    photo: view rmbg.core.RgbaImage,
+    focus: Focus,
+    bg: view rmbg.core.Background,
+    fx: rmbg.metal.Effects,
+    want: rmbg.metal.Want,
+) -> Pass needs { rmbg.metal.Engine } fails { CutoutError } {
+    match focus {
+        Focus.Whole => Pass { out: infer(photo, bg, fx, want)?, clipped: .None, zoom_note: .None }
+        Focus.Zoom => zoom_pass(photo, bg, fx, want)?
+        Focus.Area { area } => area_pass(photo, area, bg, fx, want)?
+    }
+}
+
+priv fn ms_since(start: u64) -> f64 {
+    (std.perf.now_ns() - start).to_f64() / 1000000.0
+}
+
+pub fn cut_out(photo: view rmbg.core.RgbaImage, opts: view CutoutOptions) -> Cutout needs { rmbg.metal.Engine } fails { CutoutError } {
+    let started = std.perf.now_ns()
+    // Blur is made from the photo by the engine, so products on it can only be cropped
+    // afterwards. Every other product backdrop is laid under a transparent cutout.
+    let blurred = opts.bg is .Blur { .. }
+    let want = rmbg.metal.Want { rgba: true, alpha: opts.want_alpha || (opts.product.is_some() && blurred) }
+    let pass = if opts.product.is_some() && !blurred {
+        run_pass(photo, opts.focus, rmbg.core.Background.Transparent, opts.fx, want)?
+    } else {
+        run_pass(photo, opts.focus, opts.bg, opts.fx, want)?
+    }
+    let infer_ms = ms_since(started)
+    let composing = std.perf.now_ns()
+    let Pass { out, clipped, zoom_note } = pass
+    let rmbg.metal.Output { rgba, alpha, gpu_ms } = out
+    let image = rmbg.core.RgbaImage { w: photo.w, h: photo.h, pixels: rgba }
+    let no_subject = false
+    if opts.product is .Some(layout) {
+        let subject = if blurred {
+            rmbg.core.mask_bounds(alpha.view_of(), photo.w, photo.h)
+        } else {
+            rmbg.core.alpha_bounds(image.pixels.view_of(), photo.w, photo.h)
+        }
+        no_subject = subject.is_none()
+        if !blurred {
+            image = try { rmbg.core.render_product(image.pixels.view_of(), photo.w, photo.h, opts.bg, layout)? } catch {
+                e => fail CutoutError.Image { cause: e }
+            }
+        } else if subject is .Some(b) {
+            image = crop(image.pixels.view_of(), photo.w, photo.h, b)?
+        }
+    }
+    Cutout {
+        image,
+        alpha: if opts.want_alpha { alpha } else { [] },
+        no_subject,
+        clipped,
+        zoom_note,
+        gpu_ms,
+        infer_ms,
+        compose_ms: ms_since(composing),
+    }
+}

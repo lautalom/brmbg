@@ -276,6 +276,10 @@ pub fn parse_manifest(data: [u8], verify_payloads: bool) -> ModelManifest fails 
     let op_count = std.bytes.load_u32_le(data, 52u64)
     let num_slots = std.bytes.load_u32_le(data, 56u64)
 
+    if op_count == 0u32 || num_slots == 0u32 {
+        fail WeightError.InvalidLayout
+    }
+
     let header = ModelHeader {
         version,
         arch_id,
@@ -413,6 +417,13 @@ pub fn parse_manifest(data: [u8], verify_payloads: bool) -> ModelManifest fails 
         }
         if b_tensor != -1i32 && (b_tensor < 0i32 || b_tensor.to_u64() >= tensor_count.to_u64()) {
             fail WeightError.InvalidTensorRef { op_index: idx, tensor_index: b_tensor }
+        }
+        // The same inputs csrc/engine_core.c insists on.
+        if op_type == RMBG_OP_CONV2D && (w_tensor < 0i32 || b_tensor < 0i32) {
+            fail WeightError.InvalidTensorRef { op_index: idx, tensor_index: -1 }
+        }
+        if (op_type == RMBG_OP_CONCAT || op_type == RMBG_OP_ADD) && in1_slot < 0i16 {
+            fail WeightError.InvalidSlotRef { op_index: idx, slot: in1_slot }
         }
 
         ops.push(OpEntry {

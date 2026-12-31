@@ -1,0 +1,12 @@
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":133.9595184326172,"wall_ms":144.160056}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":142.48965454101562,"wall_ms":143.097376}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":134.6374053955078,"wall_ms":137.475428}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":133.00013732910156,"wall_ms":151.283091}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":134.57357788085938,"wall_ms":171.648376}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"full","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":175.399324,"single_image_median_ms":144.160056,"single_image_mean_ms":149.5328654,"video_frames":300,"video_total_s":43.961817772,"video_fps":6.824103624556555,"keyframes":300,"skipped":0,"skip_ratio":0.0,"peak_rss_bytes":178122752,"peak_rss_mb":169.87109375}
+{"kind":"photo","name":"01_portrait_hair.jpg","w":2967,"h":2278,"gpu_ms":139.23074340820312,"wall_ms":149.738647}
+{"kind":"photo","name":"02_product.jpg","w":1000,"h":667,"gpu_ms":128.82156372070312,"wall_ms":129.757805}
+{"kind":"photo","name":"03_pet.jpg","w":1440,"h":1079,"gpu_ms":139.23471069335938,"wall_ms":141.506115}
+{"kind":"photo","name":"04_busy_street.jpg","w":3927,"h":2823,"gpu_ms":136.32040405273438,"wall_ms":154.30982}
+{"kind":"photo","name":"05_highres_4k.jpg","w":4160,"h":3120,"gpu_ms":135.2742156982422,"wall_ms":171.846352}
+{"tool":"brmbg","model":"isnet-general-use-fp16","mode":"delta-skip","device":"AMD Radeon 890M Graphics (RADV STRIX1) (Vulkan)","weights_bytes":88096768,"arena_bytes":196345856,"cold_start_ms":191.502945,"single_image_median_ms":149.738647,"single_image_mean_ms":149.43174779999998,"video_frames":300,"video_total_s":27.801126806,"video_fps":10.790929522153556,"keyframes":163,"skipped":137,"skip_ratio":0.45666666666666667,"peak_rss_bytes":177459200,"peak_rss_mb":169.23828125}

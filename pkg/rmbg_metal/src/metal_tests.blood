@@ -21,8 +21,48 @@ test "metal open rejects missing weights file" {
     }
 }
 
-test "peak_rss_bytes returns positive count" {
+test "effect flags keep one bit per effect" {
+    assert effect_flags(Effects { feather: 9, decontaminate: false, refine_edges: false }) == 0u32
+    assert effect_flags(Effects { feather: 0, decontaminate: false, refine_edges: true }) == EFFECT_REFINE_EDGES
+    assert effect_flags(Effects { feather: 0, decontaminate: true, refine_edges: true }) == 3u32
+}
+
+test "backgrounds become C arguments" {
+    let clear = backdrop_of(rmbg.core.Background.Transparent)
+    assert clear.mode == BG_TRANSPARENT && clear.rgba.is_none()
+    let solid = backdrop_of(rmbg.core.Background.Solid { r: 0x1A, g: 0x2B, b: 0x3C })
+    assert solid.mode == BG_SOLID_RGB && solid.packed == 0x1A2B3Cu32
+    let blur = backdrop_of(rmbg.core.Background.Blur { radius: 14 })
+    assert blur.mode == BG_BLUR_SOURCE && blur.packed == 14u32
+    let photo = rmbg.core.Background.Image { rgba: Vec.filled<u8>(24, 7), w: 3, h: 2 }
+    let image = backdrop_of(photo)
+    assert image.mode == BG_IMAGE_RGBA && image.w == 3u32 && image.h == 2u32
+    assert image.rgba is .Some(px) && px.len() == 24u64
+}
+
+test "output buffers follow the frame and what is wanted" {
+    let px = Vec.filled<u8>(18, 0)
+    let frame = Frame { pixels: px.view_of(), w: 3, h: 2, channels: 3 }
+    let out = Output.new()
+    fit_output(mut out, frame, Want { rgba: true, alpha: true })
+    assert out.rgba.len() == 24u64 && out.alpha.len() == 6u64
+    out.alpha[0] = 9
+    fit_output(mut out, frame, Want { rgba: false, alpha: true })
+    assert out.rgba.is_empty() && out.alpha[0] == 9u8
+}
+
+test "calls without an engine fail with a message" {
     provide { MetalShim } {
-        assert peak_rss_bytes() > 0u64
+        let none = MetalEngine { handle: 0 }
+        let message = try {
+            provide { Engine.Live(none) } {
+                Engine.start_video(0.0)?
+                ""
+            }
+        } catch {
+            MetalError { message, .. } => message
+        }
+        close(move none)
+        assert message == "video start failed"
     }
 }

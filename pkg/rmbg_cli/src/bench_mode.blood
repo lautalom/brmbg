@@ -1,0 +1,123 @@
+namespace rmbg.cli
+
+@derive(std.Json)
+struct CliBenchRow {
+    tool: str
+    model: str
+    mode: str
+    device: str
+    weights_bytes: u64
+    arena_bytes: u64
+    cold_start_ms: f64
+    single_image_median_ms: f64
+    single_image_mean_ms: f64
+    video_frames: u64
+    video_total_s: f64
+    video_fps: f64
+    keyframes: u64
+    skipped: u64
+    skip_ratio: f64
+    peak_rss_bytes: u64
+    peak_rss_mb: f64
+}
+
+@derive(std.Json)
+struct CliPhotoRow {
+    kind: str
+    name: str
+    w: u32
+    h: u32
+    gpu_ms: f64
+    wall_ms: f64
+}
+
+priv fn read_photo(path: str) -> rmbg.core.RgbaImage needs { std.sys.Fs } fails { CliError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "read $path failed" }
+    }
+    try { rmbg.core.decode_rgba(data, MAX_DECODE_PIXELS)? } catch {
+        e => fail CliError { message: "decode $path: $e" }
+    }
+}
+
+// GPU and wall milliseconds of one cutout on a transparent background.
+priv fn time_photo(path: str, photo: view rmbg.core.RgbaImage, refine_edges: bool, read_back: bool) -> (f64, f64) needs { rmbg.metal.Engine } fails { CliError } {
+    let frame = rmbg.metal.Frame { pixels: photo.pixels.view_of(), w: photo.w, h: photo.h, channels: 4 }
+    let fx = rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges }
+    let out = rmbg.metal.Output.new()
+    let started = std.perf.now_ns()
+    try { rmbg.metal.Engine.infer(frame, rmbg.core.Background.Transparent, fx, rmbg.metal.Want { rgba: read_back, alpha: false }, false, mut out)? } catch {
+        e => fail CliError { message: "infer $path: $e" }
+    }
+    (out.gpu_ms.to_f64(), (std.perf.now_ns() - started).to_f64() / 1000000.0)
+}
+
+priv fn run_bench(plan: view BenchPlan, open_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, rmbg.metal.Engine } fails { CliError } {
+    let info = try { rmbg.metal.Engine.info()? } catch {
+        e => fail CliError { message: "failed to read model info: $e" }
+    }
+    let names: Vec<str> = []
+    if (!plan.photo_dir.is_empty()) {
+        let entries = try { std.sys.Fs.list(plan.photo_dir)? } catch {
+            std.sys.IoError { .. } => fail CliError { message: "failed to list --bench-dir" }
+        }
+        for e in entries {
+            if (is_image_name(e.name)) { names.push(e.name.clone()) }
+        }
+        names.sort()
+    }
+    let cold_start_ms = open_ms
+    if (names.len() > 0) {
+        let path = std.path.join(plan.photo_dir, names[0])
+        let (_, wall_ms) = time_photo(path, read_photo(path)?, plan.refine_edges, false)?
+        cold_start_ms += wall_ms
+    }
+
+    let times_ms: Vec<f64> = []
+    let sum_ms: f64 = 0.0
+    for name in names {
+        let path = std.path.join(plan.photo_dir, name)
+        let photo = read_photo(path)?
+        let (gpu_ms, wall_ms) = time_photo(path, photo, plan.refine_edges, true)?
+        times_ms.push(wall_ms)
+        sum_ms += wall_ms
+        let row = CliPhotoRow { kind: "photo", name: name.clone(), w: photo.w, h: photo.h, gpu_ms, wall_ms }
+        write_out_line("${std.json.encode(row)}\n")?
+    }
+    let median_ms: f64 = 0.0
+    let mean_ms: f64 = 0.0
+    if (times_ms.len() > 0) {
+        mean_ms = sum_ms / times_ms.len().to_f64()
+        std.perf.stats.sort_f64(mut times_ms)
+        median_ms = times_ms[times_ms.len() / 2]
+    }
+
+    let clip = if (plan.video.is_empty()) {
+        ClipResult { stats: rmbg.matting.VideoStats { frames: 0, keyframes: 0, skipped: 0, gpu_ms: 0.0 }, total_ms: 0.0, fps: 0.0 }
+    } else {
+        time_clip(plan.video, plan.options, plan.max_frames)?
+    }
+    let st = clip.stats
+    let rss_bytes = rmbg.metal.Engine.peak_rss_bytes()
+    let summary = CliBenchRow {
+        tool: "brmbg"
+        model: "isnet-general-use-fp16"
+        mode: if (plan.options.reuse.is_some()) { "delta-skip" } else { "full" }
+        device: info.device
+        weights_bytes: info.weights_bytes
+        arena_bytes: info.arena_bytes
+        cold_start_ms: cold_start_ms
+        single_image_median_ms: median_ms
+        single_image_mean_ms: mean_ms
+        video_frames: st.frames
+        video_total_s: clip.total_ms / 1000.0
+        video_fps: clip.fps
+        keyframes: st.keyframes
+        skipped: st.skipped
+        skip_ratio: if (st.frames > 0) { st.skipped.to_f64() / st.frames.to_f64() } else { 0.0 }
+        peak_rss_bytes: rss_bytes
+        peak_rss_mb: rss_bytes.to_f64() / 1048576.0
+    }
+    write_out_line("${std.json.encode(summary)}\n")?
+    0
+}

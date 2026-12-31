@@ -1,0 +1,255 @@
+namespace rmbg.matting
+
+// Geometry and matte blending for the second model pass (--zoom and --region).
+
+// Alpha from here up counts when looking for the subject's box.
+priv const ZOOM_BOX_ALPHA: u8 = 26u8
+priv const ZOOM_SOLID_ALPHA: u8 = 128u8
+priv const ZOOM_MIN_SIDE: u64 = 128
+priv const REGION_LIMIT: i64 = 1_000_000_000
+
+// A rectangle in image pixels that may start or end outside the image.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegionError {
+    Malformed
+    Empty
+}
+
+priv fn region_field(s: str) -> i64 fails { RegionError } {
+    let v = try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => fail RegionError.Malformed
+        std.Overflow => fail RegionError.Malformed
+    }
+    if v > REGION_LIMIT || v < -REGION_LIMIT {
+        fail RegionError.Malformed
+    }
+    v
+}
+
+// "X,Y,W,H" in pixels.
+pub fn parse_region(s: str) -> Region fails { RegionError } {
+    let parts = s.split(",")
+    if parts.len() != 4u64 {
+        fail RegionError.Malformed
+    }
+    let r = Region {
+        x: region_field(parts[0])?
+        y: region_field(parts[1])?
+        w: region_field(parts[2])?
+        h: region_field(parts[3])?
+    }
+    if r.w <= 0 || r.h <= 0 {
+        fail RegionError.Empty
+    }
+    r
+}
+
+priv fn clip_axis(start: i64, len: i64, limit: u32) -> (u32, u32) {
+    let lim = limit.to_i64()
+    let lo = if start < 0 { 0i64 } else if start > lim { lim } else { start }
+    let end = start + len
+    let hi = if end < lo { lo } else if end > lim { lim } else { end }
+    (lo.to_u32(), (hi - lo).to_u32())
+}
+
+// The part of `r` inside a w x h image, or None when they do not overlap.
+priv fn clip_region(r: Region, w: u32, h: u32) -> Option<rmbg.core.Box> {
+    let (x, bw) = clip_axis(r.x, r.w, w)
+    let (y, bh) = clip_axis(r.y, r.h, h)
+    if bw == 0u32 || bh == 0u32 {
+        return .None
+    }
+    .Some(rmbg.core.Box { x, y, w: bw, h: bh })
+}
+
+// `b` grown by a tenth of its size on every side, for the model to see around it.
+priv fn context_crop(b: rmbg.core.Box, w: u32, h: u32) -> rmbg.core.Box {
+    let mx = b.w.to_i64() / 10
+    let my = b.h.to_i64() / 10
+    let (x, cw) = clip_axis(b.x.to_i64() - mx, b.w.to_i64() + 2 * mx, w)
+    let (y, ch) = clip_axis(b.y.to_i64() - my, b.h.to_i64() + 2 * my, h)
+    rmbg.core.Box { x, y, w: cw, h: ch }
+}
+
+// Bounds of every pixel that may belong to a subject, so several subjects share one box.
+priv fn subject_box(alpha: [u8], w: u32, h: u32) -> Option<rmbg.core.Box> {
+    let wu = w.to_u64()
+    let x0 = wu
+    let y0 = h.to_u64()
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..wu {
+            if alpha[y * wu + x] >= ZOOM_BOX_ALPHA {
+                if x < x0 { x0 = x }
+                if x + 1u64 > x1 { x1 = x + 1u64 }
+                if y < y0 { y0 = y }
+                y1 = y + 1u64
+            }
+        }
+    }
+    if x1 == 0u64 {
+        return .None
+    }
+    .Some(rmbg.core.Box { x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32() })
+}
+
+// Start and length of the crop along one axis: centered on the subject, kept inside.
+priv fn crop_axis(start: u32, len: u32, margin: u64, limit: u32) -> (u32, u32) {
+    let lim = limit.to_u64()
+    let size = len.to_u64() + 2u64 * margin
+    if size < ZOOM_MIN_SIDE { size = ZOOM_MIN_SIDE }
+    if size > lim { size = lim }
+    let lead = (size - len.to_u64()) / 2u64
+    let from = if start.to_u64() > lead { start.to_u64() - lead } else { 0u64 }
+    if from + size > lim { from = lim - size }
+    (from.to_u32(), size.to_u32())
+}
+
+// The crop for a second pass: the subject plus a quarter of its longer side. None when the
+// model would see the subject less than 1.5 times larger per side than it already did.
+priv fn zoom_crop(subject: rmbg.core.Box, w: u32, h: u32) -> Option<rmbg.core.Box> {
+    let side = if subject.w > subject.h { subject.w } else { subject.h }
+    let margin = side.to_u64() / 4u64
+    let (x, cw) = crop_axis(subject.x, subject.w, margin, w)
+    let (y, ch) = crop_axis(subject.y, subject.h, margin, h)
+    if w.to_u64() * h.to_u64() * 4u64 < cw.to_u64() * ch.to_u64() * 9u64 {
+        return .None
+    }
+    .Some(rmbg.core.Box { x, y, w: cw, h: ch })
+}
+
+// False when the second pass cannot be trusted: it lost a separate piece the first pass was
+// sure about, or covers more than twice as much. `full` is the first matte of the whole
+// image, `part` the second matte of `crop`.
+priv fn zoom_agrees(full: [u8], w: u32, crop: rmbg.core.Box, part: [u8]) -> bool {
+    let cw = crop.w.to_u64()
+    let ch = crop.h.to_u64()
+    let n = cw * ch
+    let stride = w.to_u64()
+    let origin = crop.y.to_u64() * stride + crop.x.to_u64()
+    let before: u64 = 0
+    let after: u64 = 0
+    let solid: u64 = 0
+    for y in 0u64..ch {
+        for x in 0u64..cw {
+            let a = full[origin + y * stride + x]
+            before += a.to_u64()
+            after += part[y * cw + x].to_u64()
+            if a >= ZOOM_SOLID_ALPHA { solid += 1 }
+        }
+    }
+    if solid == 0u64 || after > 2u64 * before {
+        return false
+    }
+
+    // Connected pieces of the first matte. Specks under 2% of the solid area do not count.
+    let smallest = if solid / 50u64 > 16u64 { solid / 50u64 } else { 16u64 }
+    let seen = std.Vec.zeroed_u8(n)
+    let stack: Vec<u64> = []
+    for start in 0u64..n {
+        if seen[start] != 0u8 || full[origin + (start / cw) * stride + start % cw] < ZOOM_SOLID_ALPHA {
+            continue
+        }
+        seen[start] = 1u8
+        stack.push(start)
+        let size: u64 = 0
+        let kept: u64 = 0
+        while stack.len() > 0u64 {
+            let i = stack[stack.len() - 1u64]
+            stack.truncate(stack.len() - 1u64)
+            size += 1
+            if part[i] >= ZOOM_SOLID_ALPHA { kept += 1 }
+            let x = i % cw
+            let y = i / cw
+            let next = [
+                if x > 0u64 { i - 1u64 } else { i }
+                if x + 1u64 < cw { i + 1u64 } else { i }
+                if y > 0u64 { i - cw } else { i }
+                if y + 1u64 < ch { i + cw } else { i }
+            ]
+            for j in next {
+                if seen[j] == 0u8 && full[origin + (j / cw) * stride + j % cw] >= ZOOM_SOLID_ALPHA {
+                    seen[j] = 1u8
+                    stack.push(j)
+                }
+            }
+        }
+        if size >= smallest && kept * 10u64 < size {
+            return false
+        }
+    }
+    true
+}
+
+// Weight numerator and denominator along one axis: 1 over the subject, falling to nearly 0
+// at a crop edge that lies inside the image.
+priv fn ramp(i: u64, lead: u64, trail: u64, len: u64, inner_lo: bool, inner_hi: bool) -> (u64, u64) {
+    if inner_lo && i < lead {
+        return (i + 1u64, lead + 1u64)
+    }
+    if inner_hi && i >= len - trail {
+        return (len - i, trail + 1u64)
+    }
+    (1u64, 1u64)
+}
+
+// The full-size matte after zooming: the second pass over the subject, faded out across the
+// crop margin, and nothing outside the crop (the first pass found no subject there).
+priv fn blend_zoom(w: u32, h: u32, crop: rmbg.core.Box, subject: rmbg.core.Box, part: [u8]) -> Vec<u8> {
+    let stride = w.to_u64()
+    let out = std.Vec.zeroed_u8(stride * h.to_u64())
+    let cw = crop.w.to_u64()
+    let ch = crop.h.to_u64()
+    let left = (subject.x - crop.x).to_u64()
+    let top = (subject.y - crop.y).to_u64()
+    let right = cw - left - subject.w.to_u64()
+    let bottom = ch - top - subject.h.to_u64()
+    for y in 0u64..ch {
+        let (yn, yd) = ramp(y, top, bottom, ch, crop.y > 0u32, crop.y + crop.h < h)
+        for x in 0u64..cw {
+            let (xn, xd) = ramp(x, left, right, cw, crop.x > 0u32, crop.x + crop.w < w)
+            let (num, den) = if xn * yd < yn * xd { (xn, xd) } else { (yn, yd) }
+            let v = (part[y * cw + x].to_u64() * num + den / 2u64) / den
+            out[(crop.y.to_u64() + y) * stride + crop.x.to_u64() + x] = v.to_u8()
+        }
+    }
+    out
+}
+
+// A full-size matte that is `part` (the matte of `crop`) inside `keep` and 0 outside.
+// `keep` must lie inside `crop`.
+priv fn region_matte(w: u32, h: u32, crop: rmbg.core.Box, keep: rmbg.core.Box, part: [u8]) -> Vec<u8> {
+    let stride = w.to_u64()
+    let out = std.Vec.zeroed_u8(stride * h.to_u64())
+    let cw = crop.w.to_u64()
+    for y in keep.y.to_u64()..(keep.y + keep.h).to_u64() {
+        for x in keep.x.to_u64()..(keep.x + keep.w).to_u64() {
+            out[y * stride + x] = part[(y - crop.y.to_u64()) * cw + x - crop.x.to_u64()]
+        }
+    }
+    out
+}
+
+// Overwrites a full-size image of `ch` channels with `from` everywhere outside `keep`.
+priv fn copy_outside(mut img: Vec<u8>, from: [u8], w: u32, ch: u64, keep: rmbg.core.Box) {
+    let stride = w.to_u64()
+    for i in 0u64..img.len() / ch {
+        let x = i % stride
+        let y = i / stride
+        if x < keep.x.to_u64() || x >= (keep.x + keep.w).to_u64()
+            || y < keep.y.to_u64() || y >= (keep.y + keep.h).to_u64() {
+            for c in i * ch..(i + 1u64) * ch {
+                img[c] = from[c]
+            }
+        }
+    }
+}

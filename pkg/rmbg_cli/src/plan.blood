@@ -1,0 +1,417 @@
+namespace rmbg.cli
+
+// Turns the command line into one Plan, or an error. Everything that can be refused is refused
+// here, before the engine is opened and before anything is written, so the runners only run.
+
+struct Plan {
+    model_path: str
+    verify_weights: bool
+    stats: bool
+    action: Action
+}
+
+enum Action {
+    Help
+    Smoke
+    Bench { bench: BenchPlan }
+    Images { images: ImagePlan }
+    Video { video: VideoPlan }
+}
+
+// "-" is stdin or stdout. `alpha_path` is "" when no matte is wanted.
+struct ImageJob {
+    name: str
+    in_path: str
+    out_path: str
+    alpha_path: str
+}
+
+struct ImagePlan {
+    options: rmbg.matting.CutoutOptions
+    format: ImageFormat
+    quality: u32
+    jobs: Vec<ImageJob>
+    // One failed photo does not stop the others.
+    batch: bool
+    // Folders to create first.
+    folders: Vec<str>
+}
+
+struct VideoPlan {
+    in_path: str
+    target: VideoTarget
+    // "" when no mattes are wanted.
+    alpha_dir: str
+    // 0 is all of them.
+    max_frames: u64
+    options: rmbg.matting.VideoOptions
+}
+
+struct BenchPlan {
+    photo_dir: str
+    video: str
+    max_frames: u64
+    refine_edges: bool
+    options: rmbg.matting.VideoOptions
+}
+
+// Batch output names for `names` (sorted). Names that would collide, ignoring case, become
+// <stem>_<input extension>.<ext>, with _2, _3... appended until unused.
+priv fn plan_output_names(names: [str], ext: str) -> Vec<str> {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for nm in names {
+        let key = lower_ascii(stem_of(nm))
+        let seen = counts.lookup(key) ?? 0u64
+        counts.insert(move key, seen + 1u64)
+    }
+    let taken: std.Set<str> = std.Set.new()
+    for nm in names {
+        let key = lower_ascii(stem_of(nm))
+        if ((counts.lookup(key) ?? 0u64) == 1u64) { let _ = taken.insert(move key) }
+    }
+    let out: Vec<str> = []
+    for nm in names {
+        let stem = stem_of(nm)
+        if ((counts.lookup(lower_ascii(stem)) ?? 0u64) == 1u64) {
+            out.push("$stem.$ext")
+            continue
+        }
+        let whole = nm.clone()
+        let src_ext = lower_ascii(whole[stem.len() + 1..whole.len()].clone())
+        let base = "${stem}_$src_ext"
+        let pick = base.clone()
+        let n: u64 = 2
+        while (taken.contains(lower_ascii(pick))) {
+            pick = "${base}_$n"
+            n += 1
+        }
+        let _ = taken.insert(lower_ascii(pick))
+        out.push("$pick.$ext")
+    }
+    out
+}
+
+priv const DEFAULT_JPEG_QUALITY: u32 = 92
+
+priv fn format_ext(format: ImageFormat) -> str {
+    match format {
+        ImageFormat.Png => "png"
+        ImageFormat.Webp => "webp"
+        ImageFormat.Jpeg => "jpg"
+    }
+}
+
+// The format an output path's extension names.
+priv fn path_format(path: str) -> Option<ImageFormat> {
+    let low = lower_ascii(path)
+    if (low.ends_with(".png")) { return .Some(ImageFormat.Png) }
+    if (low.ends_with(".webp")) { return .Some(ImageFormat.Webp) }
+    if (low.ends_with(".jpg") || low.ends_with(".jpeg")) { return .Some(ImageFormat.Jpeg) }
+    .None
+}
+
+// A dot after the first byte of the file name, followed by something that is no output format.
+priv fn has_unknown_extension(path: str) -> bool {
+    if (path_format(path).is_some()) { return false }
+    if std.path.file_name_view(path) is .Some(name) {
+        let i: u64 = 1
+        while (i + 1 < name.len()) {
+            if (name.byte(i) == 46) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+// --format wins, then the output extension, then PNG.
+priv fn output_format(format: Option<ImageFormat>, out_path: str) -> ImageFormat {
+    format ?? (path_format(out_path) ?? ImageFormat.Png)
+}
+
+priv fn out_container(path: str) -> str fails { CliError } {
+    let lp = lower_ascii(path)
+    if (lp.ends_with(".mp4") || lp.ends_with(".m4v")) { return "mp4" }
+    if (lp.ends_with(".mov")) { return "mov" }
+    if (lp.ends_with(".webm")) { return "webm" }
+    if (lp.ends_with(".mkv")) { return "mkv" }
+    if (lp.ends_with(".avi")) { return "avi" }
+    fail CliError { message: "unsupported video output $path: use .mov, .mp4, .webm, .mkv or .avi" }
+}
+
+priv fn resolve_codec(codec: str, container: str, transparent: bool) -> str fails { CliError } {
+    if (transparent) {
+        if (container == "mp4" || container == "avi") {
+            fail CliError { message: ".$container cannot carry transparency: use a .mov (ProRes 4444), .webm or .mkv (VP9) output, or pass an opaque --bg" }
+        }
+        if (codec == "h264") {
+            fail CliError { message: "h264 has no alpha channel: use --codec auto, prores, vp9 or qtrle, or pass an opaque --bg" }
+        }
+    }
+    if (codec == "auto") {
+        if (container == "webm") { return "vp9" }
+        if (transparent) {
+            if (container == "mov") { return "prores" }
+            return "vp9"
+        }
+        return "h264"
+    }
+    if (container == "webm" && codec != "vp9") {
+        fail CliError { message: ".webm cannot hold $codec: use --codec vp9 or auto, or change the output extension" }
+    }
+    if (container == "mp4" && (codec == "prores" || codec == "qtrle")) {
+        fail CliError { message: ".mp4 cannot hold $codec: use a .mov or .mkv output" }
+    }
+    if (container == "mov" && codec == "vp9") {
+        fail CliError { message: ".mov cannot hold vp9: use --codec prores or auto, or a .webm or .mkv output" }
+    }
+    if (container == "avi" && codec != "h264") {
+        fail CliError { message: ".avi output supports only h264: use a .mov or .mkv output for $codec" }
+    }
+    codec.clone()
+}
+
+priv fn load_background(arg: view BgArg) -> rmbg.core.Background needs { std.sys.Fs } fails { CliError } {
+    match arg {
+        BgArg.Transparent => rmbg.core.Background.Transparent
+        BgArg.Solid { r, g, b } => rmbg.core.Background.Solid { r, g, b }
+        BgArg.Blur { radius } => rmbg.core.Background.Blur { radius }
+        BgArg.File { path } => {
+            let data = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { .. } => fail CliError { message: "failed to read background image: $path" }
+            }
+            let image = try { rmbg.core.decode_rgba(data, MAX_DECODE_PIXELS)? } catch {
+                e => fail CliError { message: "failed to decode background image: $e" }
+            }
+            rmbg.core.Background.Image { rgba: image.pixels, w: image.w, h: image.h }
+        }
+    }
+}
+
+// The files a run reads: `inputs` and the background image.
+priv fn files_read(f: view Flags, move inputs: Vec<str>) -> Vec<str> {
+    if f.bg is .File { path } { inputs.push(path.clone()) }
+    inputs
+}
+
+// Writes replace files, so no target may be one of the files being read.
+priv fn refuse_overwrite(inputs: [str], targets: [str]) needs { std.sys.Fs } fails { CliError } {
+    let keys: std.Set<str> = std.Set.new()
+    for p in inputs {
+        if file_key(p) is .Some(k) { let _ = keys.insert(k.clone()) }
+    }
+    for t in targets {
+        if file_key(t) is .Some(k) {
+            if (keys.contains(k)) { fail CliError { message: "refusing to overwrite an input: $t" } }
+        }
+    }
+}
+
+// The mattes a video would replace in `dir`. How many frames there will be is not known yet.
+priv fn existing_mattes(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return out
+    }
+    for e in entries {
+        if (e.name.starts_with("frame_") && e.name.ends_with(".png")) { out.push(std.path.join(dir, e.name)) }
+    }
+    out
+}
+
+priv fn has_product_flags(f: view Flags) -> bool {
+    f.trim || f.pad.is_some() || f.canvas.is_some() || f.shadow_opacity.is_some()
+}
+
+priv fn plan_product(f: view Flags) -> Option<rmbg.core.ProductOptions> fails { CliError } {
+    if (!has_product_flags(f)) { return .None }
+    let pad = f.pad ?? Pad { amount: 0, percent: false }
+    let canvas = f.canvas ?? Canvas { w: 0, h: 0 }
+    if (canvas.w > 0) {
+        let short = std.num.min(canvas.w, canvas.h)
+        if (rmbg.core.pad_pixels(pad.amount, pad.percent, short).to_u64() * 2 >= short.to_u64()) {
+            fail CliError { message: "--pad ${pad.amount}${if (pad.percent) { "%" } else { "" }} leaves no room inside --canvas ${canvas.w}x${canvas.h}" }
+        }
+    }
+    .Some(rmbg.core.ProductOptions {
+        trim: f.trim, pad: pad.amount, pad_percent: pad.percent, canvas_w: canvas.w, canvas_h: canvas.h, shadow_opacity: f.shadow_opacity ?? 0.0,
+    })
+}
+
+priv fn takes_image_flags(f: view Flags) -> bool {
+    has_product_flags(f) || f.format.is_some() || f.quality.is_some() || f.in_path == "-" || f.out_path == "-"
+}
+
+priv fn refuse_focus(f: view Flags) fails { CliError } {
+    if (f.zoom || f.area.is_some()) { fail CliError { message: "--zoom and --region apply to images, not video or --bench" } }
+}
+
+priv fn plan_focus(f: view Flags) -> rmbg.matting.Focus fails { CliError } {
+    if f.area is .Some(area) {
+        if (f.zoom) {
+            fail CliError { message: "--region and --zoom cannot be combined: --region already runs the model on the rectangle" }
+        }
+        return rmbg.matting.Focus.Area { area }
+    }
+    if (f.zoom) { rmbg.matting.Focus.Zoom } else { rmbg.matting.Focus.Whole }
+}
+
+priv fn plan_video_options(f: view Flags, want: rmbg.metal.Want) -> rmbg.matting.VideoOptions needs { std.sys.Fs } fails { CliError } {
+    if (f.smooth && f.limits.cut <= 0.0) {
+        fail CliError { message: "--smooth needs a --cut-thresh above 0" }
+    }
+    rmbg.matting.VideoOptions {
+        bg: load_background(f.bg)?
+        fx: f.fx
+        want
+        reuse: if (f.delta_skip) { .Some(f.limits) } else { .None }
+        smooth_cut: if (f.smooth) { f.limits.cut } else { 0.0 }
+    }
+}
+
+priv fn plan_bench(f: view Flags) -> BenchPlan needs { std.sys.Fs } fails { CliError } {
+    if (takes_image_flags(f)) {
+        fail CliError { message: "--bench does not take product, --format, --quality or - options" }
+    }
+    refuse_focus(f)?
+    BenchPlan {
+        photo_dir: f.bench_dir.clone()
+        video: f.bench_video.clone()
+        max_frames: f.video_frames
+        refine_edges: f.fx.refine_edges
+        options: plan_video_options(f, rmbg.metal.Want { rgba: false, alpha: false })?
+    }
+}
+
+priv fn plan_video(f: view Flags) -> VideoPlan needs { std.sys.Fs } fails { CliError } {
+    if (takes_image_flags(f)) {
+        fail CliError { message: "--trim, --pad, --canvas, --shadow, --format, --quality and - apply to images, not video" }
+    }
+    refuse_focus(f)?
+    let transparent = f.bg is .Transparent
+    let container = out_container(f.out_path)?
+    let codec = resolve_codec(f.codec, container, transparent)?
+    let inputs = files_read(f, [f.in_path.clone()])
+    refuse_overwrite(inputs.view_of(), [f.out_path.clone()])?
+    let mattes = !f.raw_alpha_dir.is_empty()
+    if (mattes) { refuse_overwrite(inputs.view_of(), existing_mattes(f.raw_alpha_dir).view_of())? }
+    VideoPlan {
+        in_path: f.in_path.clone()
+        target: VideoTarget { path: f.out_path.clone(), container, codec, transparent }
+        alpha_dir: f.raw_alpha_dir.clone()
+        max_frames: f.video_frames
+        options: plan_video_options(f, rmbg.metal.Want { rgba: true, alpha: mattes })?
+    }
+}
+
+priv fn plan_single(f: view Flags) -> Vec<ImageJob> needs { std.sys.Fs } fails { CliError } {
+    let alpha = f.raw_alpha_path
+    if f.format is .Some(format) {
+        if path_format(f.out_path) is .Some(named) {
+            if (named != format) {
+                fail CliError { message: "--format ${format_ext(format)} contradicts the extension of --out ${f.out_path}" }
+            }
+        }
+    } else if (has_unknown_extension(f.out_path)) {
+        fail CliError { message: "unknown extension in --out ${f.out_path}; use .png, .webp or .jpg, or add --format" }
+    }
+    if (path_format(alpha) == .Some(ImageFormat.Jpeg) || has_unknown_extension(alpha)) {
+        fail CliError { message: "--raw-alpha writes a lossless mask; give it a .png or .webp name, not $alpha" }
+    }
+    let targets: Vec<str> = []
+    if (f.out_path != "-") { targets.push(f.out_path.clone()) }
+    if (!alpha.is_empty()) {
+        targets.push(alpha.clone())
+        if (f.out_path != "-" && place_key(f.out_path) == place_key(alpha)) {
+            fail CliError { message: "--out and --raw-alpha are the same file" }
+        }
+    }
+    refuse_overwrite(files_read(f, if (f.in_path == "-") { [] } else { [f.in_path.clone()] }).view_of(), targets.view_of())?
+    [ImageJob { name: f.in_path.clone(), in_path: f.in_path.clone(), out_path: f.out_path.clone(), alpha_path: alpha.clone() }]
+}
+
+priv fn plan_batch(f: view Flags, format: ImageFormat) -> Vec<ImageJob> needs { std.sys.Fs } fails { CliError } {
+    if (f.out_path == "-") {
+        fail CliError { message: "--out - cannot be used with a directory of inputs" }
+    }
+    let mattes = !f.raw_alpha_dir.is_empty()
+    if (mattes && place_key(f.out_path) == place_key(f.raw_alpha_dir)) {
+        fail CliError { message: "--out and --raw-alpha-dir are the same directory" }
+    }
+    let entries = try { std.sys.Fs.list(f.in_path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to list input dir: ${f.in_path}" }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if (e.kind != std.sys.FileKind.Dir && is_image_name(e.name)) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let outs = plan_output_names(names.view_of(), format_ext(format))
+    let masks = plan_output_names(names.view_of(), "png")
+    let jobs: Vec<ImageJob> = []
+    let inputs: Vec<str> = []
+    let targets: Vec<str> = []
+    for i in 0u64..names.len() {
+        let job = ImageJob {
+            name: names[i].clone()
+            in_path: std.path.join(f.in_path, names[i])
+            out_path: std.path.join(f.out_path, outs[i])
+            alpha_path: if (mattes) { std.path.join(f.raw_alpha_dir, masks[i]) } else { "" }
+        }
+        inputs.push(job.in_path.clone())
+        targets.push(job.out_path.clone())
+        if (mattes) { targets.push(job.alpha_path.clone()) }
+        jobs.push(job)
+    }
+    refuse_overwrite(files_read(f, inputs).view_of(), targets.view_of())?
+    jobs
+}
+
+priv fn plan_images(f: view Flags, batch: bool) -> ImagePlan needs { std.sys.Fs } fails { CliError } {
+    let focus = plan_focus(f)?
+    let product = plan_product(f)?
+    if (f.raw_alpha_path == "-") {
+        fail CliError { message: "--raw-alpha needs a file path, not -" }
+    }
+    if (f.bg is .Blur { .. } && (f.pad.is_some() || f.canvas.is_some() || f.shadow_opacity.is_some())) {
+        fail CliError { message: "--bg blur:<r> keeps the source frame; it works with --trim but not --pad, --canvas or --shadow" }
+    }
+    let format = output_format(f.format, if (batch) { "" } else { f.out_path })
+    if (format != ImageFormat.Jpeg && f.quality.is_some()) {
+        fail CliError { message: "--quality applies to JPEG output only" }
+    }
+    if (format == ImageFormat.Jpeg && f.bg is .Transparent) {
+        fail CliError { message: "JPEG has no transparency; add --bg, for example --bg '#ffffff'" }
+    }
+    let jobs = if (batch) { plan_batch(f, format)? } else { plan_single(f)? }
+    let folders: Vec<str> = []
+    if (batch) {
+        folders.push(f.out_path.clone())
+        if (!f.raw_alpha_dir.is_empty()) { folders.push(f.raw_alpha_dir.clone()) }
+    }
+    let want_alpha = if (batch) { !f.raw_alpha_dir.is_empty() } else { !f.raw_alpha_path.is_empty() }
+    ImagePlan {
+        options: rmbg.matting.CutoutOptions { bg: load_background(f.bg)?, fx: f.fx, focus, product, want_alpha }
+        format
+        quality: f.quality ?? DEFAULT_JPEG_QUALITY
+        jobs
+        batch
+        folders
+    }
+}
+
+priv fn plan_action(f: view Flags) -> Action needs { std.sys.Fs } fails { CliError } {
+    if (f.show_help) { return Action.Help }
+    if (f.smoke) { return Action.Smoke }
+    if (f.bench) { return Action.Bench { bench: plan_bench(f)? } }
+    if (f.in_path.is_empty() || f.out_path.is_empty()) {
+        fail CliError { message: "missing required --in and --out" }
+    }
+    let batch = f.in_path != "-" && is_dir(f.in_path)
+    if (!batch && is_video_path(f.in_path)) { return Action.Video { video: plan_video(f)? } }
+    Action.Images { images: plan_images(f, batch)? }
+}
+
+priv fn plan_run(args: [str]) -> Plan needs { std.sys.Fs } fails { CliError } {
+    let f = parse_args(args)?
+    Plan { model_path: f.model_path.clone(), verify_weights: f.verify_weights, stats: f.stats, action: plan_action(f)? }
+}

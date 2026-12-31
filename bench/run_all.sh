@@ -35,7 +35,7 @@ with open("bench/results/rmbg_blood.jsonl", "a") as f:
 PY
 
 echo "=== End-to-end video .mov output (alpha-preserving qtrle, --delta-skip) ==="
-"$BIN" --model "$MODEL" --in bench/assets/clip_1080p_10s.mp4 --out /tmp/out_delta.mov --delta-skip
+"$BIN" --model "$MODEL" --in bench/assets/clip_1080p_10s.mp4 --out /tmp/out_delta.mov --delta-skip --codec qtrle
 ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,duration -of default=noprint_wrappers=1 /tmp/out_delta.mov
 ls -lh /tmp/out_delta.mov
 echo "=== Binary size ==="

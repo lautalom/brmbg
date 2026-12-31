@@ -1,0 +1,309 @@
+namespace rmbg.core
+
+// Product-photo geometry and compositing: trim, pad, canvas fit and drop shadow.
+
+// Alpha at or below this is matte noise, not subject.
+pub const SUBJECT_ALPHA: u8 = 8u8
+pub const DEFAULT_SHADOW_OPACITY: f32 = 0.35
+priv const MAX_OUTPUT_PIXELS: u64 = 64_000_000
+
+@derive(Copy, Eq, Show)
+pub struct Box {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+}
+
+@derive(Copy)
+pub struct ProductOptions {
+    trim: bool
+    pad: u32
+    pad_percent: bool
+    canvas_w: u32
+    canvas_h: u32
+    shadow_opacity: f32
+}
+
+@derive(Copy)
+pub struct Layout {
+    out_w: u32
+    out_h: u32
+    src: Box
+    // Where the subject lands; dst.w == 0 means there is nothing to draw.
+    dst: Box
+    shadow_offset: u32
+    shadow_radius: u32
+}
+
+priv fn bounds_of(data: [u8], w: u32, h: u32, step: u64, first: u64) -> Option<Box> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if data.len() < wu * hu * step {
+        return .None
+    }
+    let x0 = wu
+    let y0 = hu
+    let x1: u64 = 0u64
+    let y1: u64 = 0u64
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            if data[(y * wu + x) * step + first] > SUBJECT_ALPHA {
+                if x < x0 { x0 = x }
+                if x + 1u64 > x1 { x1 = x + 1u64 }
+                if y < y0 { y0 = y }
+                y1 = y + 1u64
+            }
+        }
+    }
+    if x1 == 0u64 {
+        return .None
+    }
+    .Some(Box { x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32() })
+}
+
+pub fn alpha_bounds(rgba: [u8], w: u32, h: u32) -> Option<Box> {
+    bounds_of(rgba, w, h, 4u64, 3u64)
+}
+
+pub fn mask_bounds(alpha: [u8], w: u32, h: u32) -> Option<Box> {
+    bounds_of(alpha, w, h, 1u64, 0u64)
+}
+
+priv fn round_u32(v: f64) -> u32 {
+    (v + 0.5).to_u32()
+}
+
+// Shadow offset and blur radius for a subject whose longer side is `side`.
+priv fn shadow_metrics(side: u32) -> (u32, u32) {
+    let offset = round_u32(side.to_f64() * 0.025)
+    let radius = round_u32(side.to_f64() * 0.015)
+    (offset, if radius < 1u32 { 1u32 } else { radius })
+}
+
+// How far the shadow extends past the subject: the offset plus three box-blur passes.
+pub fn shadow_reach(side: u32) -> u32 {
+    let (offset, radius) = shadow_metrics(side)
+    offset + 3u32 * radius
+}
+
+priv fn longer(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn pad_pixels(pad: u32, percent: bool, base: u32) -> u32 {
+    if percent {
+        round_u32(base.to_f64() * pad.to_f64() / 100.0)
+    } else {
+        pad
+    }
+}
+
+priv fn clamp_side(v: u32, hi: u32) -> u32 {
+    if v < 1u32 { 1u32 } else if v > hi { hi } else { v }
+}
+
+// `bounds` is the subject's alpha box, or None for an empty matte.
+pub fn plan_layout(w: u32, h: u32, bounds: Option<Box>, opts: ProductOptions) -> Layout fails { ImageError } {
+    let full = Box { x: 0u32, y: 0u32, w, h }
+    let canvas = opts.canvas_w > 0u32 && opts.canvas_h > 0u32
+    let has_subject = bounds.is_some()
+    let shadow = opts.shadow_opacity > 0.0 && has_subject
+    let subject = match bounds {
+        .Some(b) => b
+        .None => full
+    }
+    let side = longer(subject.w, subject.h)
+    if canvas {
+        let cw = opts.canvas_w
+        let ch = opts.canvas_h
+        if cw.to_u64() * ch.to_u64() > MAX_OUTPUT_PIXELS {
+            fail ImageError.PixelLimit { w: cw, h: ch }
+        }
+        let p = pad_pixels(opts.pad, opts.pad_percent, if cw < ch { cw } else { ch })
+        if p.to_u64() * 2u64 >= (if cw < ch { cw } else { ch }).to_u64() {
+            fail ImageError.InvalidDimensions
+        }
+        if !has_subject {
+            let none = Box { x: 0u32, y: 0u32, w: 0u32, h: 0u32 }
+            return Layout { out_w: cw, out_h: ch, src: full, dst: none, shadow_offset: 0u32, shadow_radius: 0u32 }
+        }
+        let room_w = cw - 2u32 * p
+        let room_h = ch - 2u32 * p
+        let s = min_f64(room_w.to_f64() / subject.w.to_f64(), room_h.to_f64() / subject.h.to_f64())
+        if shadow {
+            // Keep room for the shadow on every side so the subject stays centered.
+            let grow = 2.0 * 0.07 * side.to_f64()
+            s = min_f64(s, cw.to_f64() / (subject.w.to_f64() + grow))
+            s = min_f64(s, ch.to_f64() / (subject.h.to_f64() + grow))
+        }
+        let dw = clamp_side(round_u32(subject.w.to_f64() * s), room_w)
+        let dh = clamp_side(round_u32(subject.h.to_f64() * s), room_h)
+        let (offset, radius) = if shadow { shadow_metrics(longer(dw, dh)) } else { (0u32, 0u32) }
+        let dst = Box { x: (cw - dw) / 2u32, y: (ch - dh) / 2u32, w: dw, h: dh }
+        return Layout { out_w: cw, out_h: ch, src: subject, dst, shadow_offset: offset, shadow_radius: radius }
+    }
+
+    let src = if opts.trim { subject } else { full }
+    let margin = pad_pixels(opts.pad, opts.pad_percent, longer(src.w, src.h))
+    if opts.trim && shadow && shadow_reach(side) > margin {
+        margin = shadow_reach(side)
+    }
+    let out_w = src.w.to_u64() + 2u64 * margin.to_u64()
+    let out_h = src.h.to_u64() + 2u64 * margin.to_u64()
+    if out_w > MAX_OUTPUT_PIXELS || out_h > MAX_OUTPUT_PIXELS || out_w * out_h > MAX_OUTPUT_PIXELS {
+        fail ImageError.PixelLimit { w: src.w, h: src.h }
+    }
+    let (offset, radius) = if shadow { shadow_metrics(side) } else { (0u32, 0u32) }
+    let dst = Box { x: margin, y: margin, w: src.w, h: src.h }
+    Layout { out_w: out_w.to_u32(), out_h: out_h.to_u32(), src, dst, shadow_offset: offset, shadow_radius: radius }
+}
+
+priv fn copy_box(rgba: [u8], w: u32, b: Box) -> Vec<u8> {
+    let row = b.w.to_u64() * 4u64
+    let out = std.Vec.zeroed_u8(row * b.h.to_u64())
+    for y in 0u64..b.h.to_u64() {
+        let at = ((b.y.to_u64() + y) * w.to_u64() + b.x.to_u64()) * 4u64
+        std.Vec.copy_from_slice(mut out, y * row, rgba, at, row)
+    }
+    out
+}
+
+pub fn crop_rgba(rgba: [u8], w: u32, h: u32, b: Box) -> RgbaImage fails { ImageError } {
+    if rgba.len() < w.to_u64() * h.to_u64() * 4u64 || b.w == 0u32 || b.h == 0u32
+        || b.x.to_u64() + b.w.to_u64() > w.to_u64() || b.y.to_u64() + b.h.to_u64() > h.to_u64() {
+        fail ImageError.InvalidDimensions
+    }
+    RgbaImage { w: b.w, h: b.h, pixels: copy_box(rgba, w, b) }
+}
+
+// Resamples in premultiplied alpha, so hidden RGB never bleeds into edges.
+priv fn scale_rgba(move pixels: Vec<u8>, w: u32, h: u32, to_w: u32, to_h: u32) -> Vec<u8> fails { ImageError } {
+    if w == to_w && h == to_h {
+        return pixels
+    }
+    let img = image.Image { w, h, pixels }
+    let out = try {
+        image.resize_with_cap(img, to_w, to_h, MAX_OUTPUT_PIXELS)?
+    } catch {
+        image.Error.Malformed => fail ImageError.Malformed
+        image.Error.Unsupported => fail ImageError.Unsupported
+        image.Error.PixelLimit { w: pw, h: ph } => fail ImageError.PixelLimit { w: pw, h: ph }
+    }
+    out.pixels
+}
+
+// The centered part of a bw x bh image with the aspect ratio of w x h.
+pub fn cover_box(bw: u32, bh: u32, w: u32, h: u32) -> Box {
+    if bw.to_u64() * h.to_u64() > bh.to_u64() * w.to_u64() {
+        let cw = clamp_side(((bh.to_u64() * w.to_u64()) / h.to_u64()).to_u32(), bw)
+        Box { x: (bw - cw) / 2u32, y: 0u32, w: cw, h: bh }
+    } else {
+        let ch = clamp_side(((bw.to_u64() * h.to_u64()) / w.to_u64()).to_u32(), bh)
+        Box { x: 0u32, y: (bh - ch) / 2u32, w: bw, h: ch }
+    }
+}
+
+priv fn fill_backdrop(bg: view Background, w: u32, h: u32, cover: bool) -> Vec<u8> fails { ImageError } {
+    let count = w.to_u64() * h.to_u64()
+    let out = std.Vec.zeroed_u8(count * 4u64)
+    match bg {
+        Background.Transparent => {}
+        Background.Solid { r, g, b } => {
+            for i in 0u64..count {
+                let d = i * 4u64
+                out[d] = r
+                out[d + 1u64] = g
+                out[d + 2u64] = b
+                out[d + 3u64] = 255u8
+            }
+        }
+        // Needs the source photo behind the subject, which a cutout no longer has.
+        Background.Blur { .. } => fail ImageError.Unsupported
+        Background.Image { rgba, w: bw, h: bh } => {
+            let full = Box { x: 0u32, y: 0u32, w: bw, h: bh }
+            let from = if cover { cover_box(bw, bh, w, h) } else { full }
+            let part = crop_rgba(rgba.view_of(), bw, bh, from)?
+            let opaque = part.pixels.clone()
+            for i in 0u64..from.w.to_u64() * from.h.to_u64() {
+                opaque[i * 4u64 + 3u64] = 255u8
+            }
+            out = scale_rgba(move opaque, from.w, from.h, w, h)?
+        }
+    }
+    out
+}
+
+// Black shadow over the backdrop: the subject's alpha, shifted down and blurred.
+priv fn draw_shadow(mut canvas: Vec<u8>, subject: [u8], layout: Layout, opacity: f32) {
+    let w = layout.out_w.to_u64()
+    let h = layout.out_h.to_u64()
+    let mask = std.Vec.zeroed_u8(w * h)
+    let dw = layout.dst.w.to_u64()
+    for y in 0u64..layout.dst.h.to_u64() {
+        let oy = layout.dst.y.to_u64() + layout.shadow_offset.to_u64() + y
+        if oy >= h {
+            break
+        }
+        for x in 0u64..dw {
+            mask[oy * w + layout.dst.x.to_u64() + x] = subject[(y * dw + x) * 4u64 + 3u64]
+        }
+    }
+    for _ in 0u64..3u64 {
+        mask = feather_alpha_u8(mask.view_of(), layout.out_w, layout.out_h, layout.shadow_radius)
+    }
+    let strength = quantize_u8(std.f32.clamp(opacity, 0.0, 1.0) * 255.0).to_u32()
+    for i in 0u64..w * h {
+        let sa = (mask[i].to_u32() * strength + 127u32) / 255u32
+        if sa > 0u32 {
+            over_pixel(mut canvas, i * 4u64, 0u8, 0u8, 0u8, sa.to_u8())
+        }
+    }
+}
+
+// Straight-alpha "over" of one pixel onto the canvas at byte offset d.
+priv fn over_pixel(mut canvas: Vec<u8>, d: u64, r: u8, g: u8, b: u8, a: u8) {
+    let fa = a.to_u32()
+    if fa == 0u32 {
+        return
+    }
+    let below = canvas[d + 3u64].to_u32() * (255u32 - fa)
+    let top = fa * 255u32
+    let total = top + below
+    let half = total / 2u32
+    canvas[d] = ((r.to_u32() * top + canvas[d].to_u32() * below + half) / total).to_u8()
+    canvas[d + 1u64] = ((g.to_u32() * top + canvas[d + 1u64].to_u32() * below + half) / total).to_u8()
+    canvas[d + 2u64] = ((b.to_u32() * top + canvas[d + 2u64].to_u32() * below + half) / total).to_u8()
+    canvas[d + 3u64] = ((total + 127u32) / 255u32).to_u8()
+}
+
+// `rgba` is a straight-alpha cutout. Layers are backdrop, then shadow, then subject.
+pub fn render_product(rgba: [u8], w: u32, h: u32, bg: view Background, opts: ProductOptions) -> RgbaImage fails { ImageError } {
+    if w == 0u32 || h == 0u32 || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        fail ImageError.InvalidDimensions
+    }
+    let layout = plan_layout(w, h, alpha_bounds(rgba, w, h), opts)?
+    // A new frame shape would distort a stretched backdrop, so crop it to fit instead.
+    let reshaped = opts.trim || opts.canvas_w > 0u32 || opts.pad > 0u32
+    let canvas = fill_backdrop(bg, layout.out_w, layout.out_h, reshaped)?
+    if layout.dst.w > 0u32 {
+        let cut = copy_box(rgba, w, layout.src)
+        let subject = scale_rgba(move cut, layout.src.w, layout.src.h, layout.dst.w, layout.dst.h)?
+        if layout.shadow_radius > 0u32 {
+            draw_shadow(mut canvas, subject.view_of(), layout, opts.shadow_opacity)
+        }
+        let dw = layout.dst.w.to_u64()
+        for y in 0u64..layout.dst.h.to_u64() {
+            let row = (layout.dst.y.to_u64() + y) * layout.out_w.to_u64() + layout.dst.x.to_u64()
+            for x in 0u64..dw {
+                let s = (y * dw + x) * 4u64
+                over_pixel(mut canvas, (row + x) * 4u64, subject[s], subject[s + 1u64], subject[s + 2u64], subject[s + 3u64])
+            }
+        }
+    }
+    RgbaImage { w: layout.out_w, h: layout.out_h, pixels: canvas }
+}

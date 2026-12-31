@@ -56,11 +56,11 @@ All integers and floating-point values are little-endian. All checksums use stan
 | `0` | `2` | `u16` | `op_type` | `1=CONV2D`, `2=MAXPOOL2D`, `3=UPSAMPLE_BILINEAR`, `4=CONCAT`, `5=ADD`, `6=SIGMOID` |
 | `2` | `2` | `u16` | `flags` | Bit 0: `FUSE_RELU`, bit 1: `ALIGN_CORNERS`, bit 2: `HALF_PIXEL`, bit 3: `OUTPUT_FP32`, bit 4: `CONV_IN_4CH`, bit 5: `CONV_OUT_1CH` |
 | `4` | `2` | `i16` | `in0_slot` | Primary input slot index |
-| `6` | `2` | `i16` | `in1_slot` | Secondary input slot index (`-1` if unused) |
+| `6` | `2` | `i16` | `in1_slot` | Secondary input slot index (`-1` if unused; concat and add need it) |
 | `8` | `2` | `i16` | `out_slot` | Output slot index |
 | `10` | `2` | `i16` | `reserved` | `0` |
-| `12` | `4` | `i32` | `w_tensor` | Weight tensor index (`-1` if unused) |
-| `16` | `4` | `i32` | `b_tensor` | Bias tensor index (`-1` if unused) |
+| `12` | `4` | `i32` | `w_tensor` | Weight tensor index (`-1` if unused; convolutions need it) |
+| `16` | `4` | `i32` | `b_tensor` | Bias tensor index (`-1` if unused; convolutions need it) |
 | `20` | `2` | `u16` | `kh` | Kernel height |
 | `22` | `2` | `u16` | `kw` | Kernel width |
 | `24` | `2` | `u16` | `sh` | Stride height |

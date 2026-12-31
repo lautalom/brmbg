@@ -1,0 +1,120 @@
+namespace rmbg.cli
+
+// Reads, cuts out and writes the photos of an ImagePlan.
+
+priv const MAX_DECODE_PIXELS: u64 = 100000000
+
+priv fn read_input(in_path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if (in_path == "-") {
+        let bytes = try { std.sys.Stdio.read_all_bytes(1073741824)? } catch {
+            std.sys.IoError { .. } => fail CliError { message: "failed to read an image from stdin" }
+        }
+        return std.bytes.Bytes.into_vec(move bytes)
+    }
+    try { std.sys.Fs.read(in_path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read image: $in_path" }
+    }
+}
+
+priv fn encode_image(rgba: [u8], w: u32, h: u32, format: ImageFormat, quality: u32) -> Vec<u8> fails { CliError } {
+    let ext = format_ext(format)
+    try {
+        match format {
+            ImageFormat.Jpeg => rmbg.core.encode_jpeg_rgba(rgba, w, h, quality)?
+            ImageFormat.Webp => rmbg.core.encode_webp_rgba(rgba, w, h)?
+            ImageFormat.Png => rmbg.core.encode_png_rgba(rgba, w, h)?
+        }
+    } catch {
+        rmbg.core.ImageError.PixelLimit { .. } => {
+            let limit = if (format == ImageFormat.Jpeg) { "JPEG (65535 px per side)" } else { "WebP (16384 px per side)" }
+            fail CliError { message: if (format == ImageFormat.Png) { "${w}x${h} is too large for PNG" } else { "${w}x${h} is too large for $limit; use PNG" } }
+        }
+        e => fail CliError { message: "$ext encode failed: $e" }
+    }
+}
+
+priv fn encode_matte(alpha: [u8], w: u32, h: u32, path: str) -> Vec<u8> fails { CliError } {
+    if (path_format(path) == .Some(ImageFormat.Webp)) {
+        return encode_image(rmbg.core.gray_to_rgba(alpha).view_of(), w, h, ImageFormat.Webp, 0)?
+    }
+    try { rmbg.core.encode_png_gray(alpha, w, h)? } catch {
+        e => fail CliError { message: "alpha png encode failed: $e" }
+    }
+}
+
+priv fn write_output(out_path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    try {
+        if (out_path == "-") {
+            std.sys.Stdio.write_out(data.view_of())?
+        } else {
+            std.sys.Fs.write(out_path, data)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to write $out_path" }
+    }
+}
+
+priv fn cut_photo(photo: view rmbg.core.RgbaImage, opts: view rmbg.matting.CutoutOptions, in_path: str) -> rmbg.matting.Cutout needs { rmbg.metal.Engine } fails { CliError } {
+    try { rmbg.matting.cut_out(photo, opts)? } catch {
+        rmbg.matting.CutoutError.Engine { cause } => fail CliError { message: "metal infer failed on $in_path: $cause" }
+        rmbg.matting.CutoutError.Image { cause } => fail CliError { message: "failed to compose $in_path: $cause" }
+        rmbg.matting.CutoutError.AreaOutside => {
+            let area = if opts.focus is .Area { area: a } { "${a.x},${a.y},${a.w},${a.h}" } else { "" }
+            fail CliError { message: "--region $area is outside $in_path (${photo.w}x${photo.h})" }
+        }
+    }
+}
+
+// Runs one photo and returns the line that reports it.
+priv fn run_job(job: view ImageJob, plan: view ImagePlan, stats_open_ms: Option<f64>) -> str needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.Engine } fails { CliError } {
+    let reading = std.perf.now_ns()
+    let data = read_input(job.in_path)?
+    let photo = try { rmbg.core.decode_rgba(data, MAX_DECODE_PIXELS)? } catch {
+        e => fail CliError { message: "failed to decode ${job.in_path}: $e" }
+    }
+    let decode_ms = (std.perf.now_ns() - reading).to_f64() / 1000000.0
+
+    let cut = cut_photo(photo, plan.options, job.in_path)?
+    if cut.clipped is .Some(b) {
+        std.sys.Stdio.eprintln("brmbg warning: --region clipped to ${b.x},${b.y},${b.w},${b.h} for ${job.in_path}")
+    }
+    if (cut.no_subject) { std.sys.Stdio.eprintln("brmbg warning: no subject found in ${job.in_path}") }
+
+    let writing = std.perf.now_ns()
+    write_output(job.out_path, encode_image(cut.image.pixels.view_of(), cut.image.w, cut.image.h, plan.format, plan.quality)?)?
+    if (!job.alpha_path.is_empty()) {
+        write_output(job.alpha_path, encode_matte(cut.alpha.view_of(), photo.w, photo.h, job.alpha_path)?)?
+    }
+    let encode_ms = (std.perf.now_ns() - writing).to_f64() / 1000000.0
+    if stats_open_ms is .Some(open_ms) {
+        if cut.zoom_note is .Some(note) { std.sys.Stdio.eprintln("stats zoom: $note") }
+        if (plan.options.product.is_some()) { std.sys.Stdio.eprintln("stats compose=${cut.compose_ms}ms") }
+        let rss_mb = rmbg.metal.Engine.peak_rss_bytes().to_f64() / 1048576.0
+        std.sys.Stdio.eprintln("stats open=${open_ms}ms decode=${decode_ms}ms gpu=${cut.gpu_ms}ms infer_wall=${cut.infer_ms}ms encode=${encode_ms}ms rss=${rss_mb}MiB")
+    }
+    "${job.name} (${photo.w}x${photo.h}) -> ${job.out_path} gpu=${cut.gpu_ms}ms wall=${cut.infer_ms}ms"
+}
+
+priv fn run_images(plan: view ImagePlan, stats_open_ms: Option<f64>) -> u8 needs { std.sys.Fs, std.sys.Stdio, rmbg.metal.Engine } fails { CliError } {
+    for dir in plan.folders { ensure_dir(dir)? }
+    let failed: u64 = 0
+    for job in plan.jobs {
+        try {
+            let line = run_job(job, plan, stats_open_ms)?
+            // With the image on stdout, the report goes to stderr.
+            if (job.out_path == "-") {
+                std.sys.Stdio.eprintln(line)
+            } else {
+                write_out_line("$line\n")?
+            }
+        } catch {
+            CliError { message } => {
+                if (!plan.batch) { fail CliError { message } }
+                std.sys.Stdio.eprintln("brmbg error: $message")
+                failed += 1
+            }
+        }
+    }
+    if (plan.batch) { write_out_line("batch: ${plan.jobs.len() - failed} succeeded, $failed failed\n")? }
+    if (failed > 0) { 1 } else { 0 }
+}

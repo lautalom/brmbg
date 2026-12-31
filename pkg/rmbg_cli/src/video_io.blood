@@ -1,0 +1,466 @@
+namespace rmbg.cli
+
+// Reads and writes video through ffprobe and ffmpeg child processes. Paths are always passed as
+// local files, and every child started here is either waited for or stopped.
+
+struct VideoProbe {
+    w: u32
+    h: u32
+    fps_str: str
+    sar: str
+    color_space: str
+    color_primaries: str
+    color_transfer: str
+    audio: Vec<str>
+}
+
+// Where the finished video goes and how it is encoded.
+struct VideoTarget {
+    path: str
+    container: str
+    codec: str
+    transparent: bool
+}
+
+priv fn make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd
+}
+
+priv fn kv_get(text: str, key: str) -> str {
+    let prefix = "$key="
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if (line.starts_with(prefix)) {
+            return line[prefix.len()..line.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn rate_value(rate: str) -> f64 {
+    let parts = rate.split("/")
+    if (parts.len() != 2) { return 0.0 }
+    let num = try { std.num.parse_f64(parts[0])? } catch { std.Malformed { .. } => 0.0 }
+    let den = try { std.num.parse_f64(parts[1])? } catch { std.Malformed { .. } => 0.0 }
+    if (den <= 0.0) { return 0.0 }
+    num / den
+}
+
+// Decode rate. The source is resampled to it, so variable-rate input keeps its timing.
+priv fn choose_fps(r_rate: str, avg_rate: str) -> str {
+    let r = rate_value(r_rate)
+    let avg = rate_value(avg_rate)
+    if (avg > 0.0) {
+        if (r > avg * 0.99 && r < avg * 1.01) { return r_rate.clone() }
+        if (r > avg * 2.0 || r > 240.0 || r <= 0.0) { return avg_rate.clone() }
+        return r_rate.clone()
+    }
+    if (r > 0.0 && r <= 240.0) { return r_rate.clone() }
+    "30/1"
+}
+
+// True when ffmpeg's autorotate transposes the frame (90 or 270 degrees).
+priv fn is_quarter_turn(rotation: str) -> bool {
+    let digits = if (rotation.starts_with("-")) { rotation[1..rotation.len()].clone() } else { rotation.clone() }
+    let deg = try { std.num.parse_f64(digits)? } catch { std.Malformed { .. } => 0.0 }
+    while (deg >= 180.0) { deg = deg - 180.0 }
+    deg > 89.0 && deg < 91.0
+}
+
+priv fn display_sar(sar: str, turned: bool) -> str {
+    let parts = sar.split(":")
+    if (parts.len() != 2 || parts[0] == "0" || parts[1] == "0" || parts[0] == parts[1]) { return "" }
+    if (turned) { return "${parts[1]}/${parts[0]}" }
+    "${parts[0]}/${parts[1]}"
+}
+
+// "file:" keeps a name that starts with "-", contains ":" or looks like a URL a plain file.
+priv fn ffmpeg_file(path: str) -> str {
+    "file:$path"
+}
+
+// Input arguments: local files only, including anything the file itself refers to.
+priv fn push_file_input(mut args: Vec<str>, path: str) {
+    push_args(mut args, ["-protocol_whitelist", "file", "-i", ffmpeg_file(path)])
+}
+
+priv fn run_ffprobe(path: str, streams: str, entries: str) -> str needs { std.sys.Process } fails { CliError } {
+    let args: Vec<str> = [
+        "-v", "error",
+        "-select_streams", streams.clone(),
+        "-show_entries", entries.clone(),
+        "-of", "default=nw=1",
+    ]
+    push_file_input(mut args, path)
+    let out = try { std.sys.Process.run(make_cmd("ffprobe", move args))? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "ffprobe io failed on $path" }
+        std.sys.Nonzero { output } => {
+            let detail = stderr_tail(output.stderr)
+            fail CliError { message: "ffprobe failed on $path\n$detail" }
+        }
+    }
+    out.stdout.clone()
+}
+
+priv fn probe_video(path: str) -> VideoProbe needs { std.sys.Process } fails { CliError } {
+    let video = run_ffprobe(path, "v:0", "stream=width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate,color_space,color_transfer,color_primaries:stream_side_data=rotation")?
+    let w_str = kv_get(video, "width")
+    let h_str = kv_get(video, "height")
+    if (w_str.is_empty() || h_str.is_empty()) {
+        fail CliError { message: "no video stream in $path" }
+    }
+    let w = parse_u64_flag(w_str, "video width")?.to_u32()
+    let h = parse_u64_flag(h_str, "video height")?.to_u32()
+    let turned = is_quarter_turn(kv_get(video, "rotation"))
+    let audio_info = run_ffprobe(path, "a", "stream=codec_name")?
+    let audio: Vec<str> = []
+    for raw in audio_info.split("\n") {
+        let line = raw.trim()
+        if (line.starts_with("codec_name=")) {
+            audio.push(line[11..line.len()].clone())
+        }
+    }
+    VideoProbe {
+        w: if (turned) { h } else { w }
+        h: if (turned) { w } else { h }
+        fps_str: choose_fps(kv_get(video, "r_frame_rate"), kv_get(video, "avg_frame_rate"))
+        sar: display_sar(kv_get(video, "sample_aspect_ratio"), turned)
+        color_space: kv_get(video, "color_space")
+        color_primaries: kv_get(video, "color_primaries")
+        color_transfer: kv_get(video, "color_transfer")
+        audio: audio
+    }
+}
+
+priv fn audio_copies(codec: str, container: str) -> bool {
+    if (container == "mkv") { return true }
+    if (container == "webm") { return codec == "opus" || codec == "vorbis" }
+    if (container == "avi") { return codec == "mp3" || codec == "ac3" || codec == "pcm_s16le" }
+    let shared = codec == "aac" || codec == "mp3" || codec == "ac3" || codec == "eac3" || codec == "alac"
+    if (container == "mp4") { return shared || codec == "opus" || codec == "flac" }
+    shared || codec.starts_with("pcm_s") || codec.starts_with("pcm_f")
+}
+
+priv fn push_args(mut args: Vec<str>, extra: [str]) {
+    let i: u64 = 0
+    while (i < extra.len()) {
+        args.push(extra[i].clone())
+        i += 1
+    }
+}
+
+priv fn push_audio_args(mut args: Vec<str>, audio: [str], container: str) {
+    let out_idx: u64 = 0
+    let i: u64 = 0
+    while (i < audio.len()) {
+        let codec = audio[i]
+        if (codec != "unknown" && codec != "none") {
+            args.push("-map")
+            args.push("1:a:$i")
+            args.push("-c:a:$out_idx")
+            if (audio_copies(codec, container)) {
+                args.push("copy")
+            } else if (container == "webm") {
+                args.push("libopus")
+                args.push("-b:a:$out_idx")
+                args.push("128k")
+                args.push("-filter:a:$out_idx")
+                args.push("aformat=channel_layouts=7.1|5.1|stereo|mono")
+            } else {
+                args.push(if (container == "avi") { "ac3" } else { "aac" })
+                args.push("-b:a:$out_idx")
+                args.push("192k")
+            }
+            out_idx += 1
+        }
+        i += 1
+    }
+}
+
+priv fn known_or(value: str, fallback: str) -> str {
+    if (value.is_empty() || value == "unknown" || value == "reserved") { return fallback.clone() }
+    value.clone()
+}
+
+priv fn is_hd(w: u32, h: u32) -> bool {
+    w >= 1280 || h > 576
+}
+
+priv fn push_video_args(mut args: Vec<str>, vp: VideoProbe, codec: str, container: str, transparent: bool) {
+    let filters: Vec<str> = []
+    if (codec == "h264" && (vp.w % 2 != 0 || vp.h % 2 != 0)) {
+        filters.push("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        filters.push("fillborders=right=${vp.w % 2}:bottom=${vp.h % 2}:mode=smear")
+    }
+    let pix_fmt = if (codec == "qtrle") {
+        if (transparent) { "argb" } else { "rgb24" }
+    } else if (codec == "prores") {
+        if (transparent) { "yuva444p10le" } else { "yuv422p10le" }
+    } else {
+        if (transparent) { "yuva420p" } else { "yuv420p" }
+    }
+    if (codec != "qtrle") {
+        let bt709 = is_hd(vp.w, vp.h) || vp.color_space == "bt709"
+        let matrix = if (bt709) { "bt709" } else { "smpte170m" }
+        let scale_matrix = if (bt709) { "bt709" } else { "bt601" }
+        let primaries = known_or(vp.color_primaries, matrix)
+        let trc = known_or(vp.color_transfer, matrix)
+        filters.push("scale=out_color_matrix=$scale_matrix:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int")
+        filters.push("format=$pix_fmt")
+        filters.push("setparams=range=tv:colorspace=$matrix:color_primaries=$primaries:color_trc=$trc")
+    }
+    if (!vp.sar.is_empty()) {
+        filters.push("setsar=${vp.sar}")
+    }
+    if (filters.len() > 0) {
+        args.push("-vf")
+        args.push(std.text.join(filters, ","))
+    }
+    if (codec == "h264") {
+        push_args(mut args, ["-c:v", "libx264", "-preset", "fast", "-crf", "18"])
+        if (container == "avi") {
+            push_args(mut args, ["-bf", "0"])
+        }
+    } else if (codec == "vp9") {
+        push_args(mut args, ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "5", "-row-mt", "1", "-tile-columns", "2", "-threads", "8", "-crf", "30", "-b:v", "0"])
+        if (transparent) {
+            push_args(mut args, ["-auto-alt-ref", "0"])
+        }
+    } else if (codec == "prores") {
+        push_args(mut args, ["-c:v", "prores_ks", "-vendor", "apl0"])
+        if (transparent) {
+            push_args(mut args, ["-profile:v", "4444", "-alpha_bits", "8"])
+        } else {
+            push_args(mut args, ["-profile:v", "hq"])
+        }
+    } else {
+        push_args(mut args, ["-c:v", "qtrle"])
+    }
+    args.push("-pix_fmt")
+    args.push(pix_fmt.clone())
+}
+
+priv fn decoder_filter(vp: VideoProbe) -> str {
+    let matrix = if (is_hd(vp.w, vp.h) && known_or(vp.color_space, "").is_empty()) { ":in_color_matrix=bt709" } else { "" }
+    "fps=fps=${vp.fps_str}:start_time=0,scale=${vp.w}:${vp.h}:flags=bicubic+accurate_rnd+full_chroma_int$matrix,format=rgb24"
+}
+
+priv fn frames_seconds(frames: u64, rate: str) -> str {
+    let fps = rate_value(rate)
+    let us = (frames.to_f64() * 1000000.0 / fps).to_u64()
+    let frac = us % 1000000
+    let pad = if (frac < 10) { "00000" } else if (frac < 100) { "0000" } else if (frac < 1000) { "000" } else if (frac < 10000) { "00" } else if (frac < 100000) { "0" } else { "" }
+    "${us / 1000000}.$pad$frac"
+}
+
+priv fn stderr_tail(text: str) -> str {
+    let s = text.trim()
+    if (s.len() <= 2000) { return s.clone() }
+    let start = s.floor_char_boundary(s.len() - 2000)
+    "...${s[start..s.len()]}"
+}
+
+priv fn decoder_args(vp: view VideoProbe, in_path: str, max_frames: u64) -> Vec<str> {
+    let args: Vec<str> = ["-v", "error", "-xerror"]
+    push_file_input(mut args, in_path)
+    push_args(mut args, ["-map", "0:v:0", "-vf", decoder_filter(vp)])
+    if (max_frames > 0) {
+        push_args(mut args, ["-frames:v", "$max_frames"])
+    }
+    push_args(mut args, ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    args
+}
+
+// `in_path` is read again for its audio.
+priv fn encoder_args(vp: view VideoProbe, target: view VideoTarget, in_path: str, max_frames: u64) -> Vec<str> {
+    let args: Vec<str> = [
+        "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-s", "${vp.w}x${vp.h}", "-framerate", vp.fps_str.clone(),
+        "-i", "-",
+    ]
+    if (vp.audio.len() > 0) {
+        if (max_frames > 0) {
+            push_args(mut args, ["-t", frames_seconds(max_frames, vp.fps_str)])
+        }
+        push_file_input(mut args, in_path)
+    }
+    push_args(mut args, ["-map", "0:v:0", "-map_chapters", "-1"])
+    push_audio_args(mut args, vp.audio.view_of(), target.container)
+    push_video_args(mut args, vp, target.codec, target.container, target.transparent)
+    args.push(ffmpeg_file(target.path))
+    args
+}
+
+// ffmpeg exits 0 on a truncated Matroska or WebM file and only logs it.
+priv fn has_demux_error(stderr: str) -> bool {
+    stderr.contains("[in#0/") || stderr.contains("File ended prematurely") || stderr.contains("partial file")
+}
+
+// Waits for a child. None when it did its job, else what went wrong.
+priv fn child_fault(move child: std.sys.IoChild, name: str, decoder: bool) -> Option<str> needs { std.sys.Process } {
+    try {
+        let out = child.close()?
+        let status = match out.status {
+            std.sys.Exit.Code { code } => if (code == 0) { "" } else { "exit code $code" },
+            std.sys.Exit.Signal { number } => "signal $number",
+            std.sys.Exit.Unknown => "unknown exit status",
+        }
+        let detail = stderr_tail(out.stderr)
+        if (!status.is_empty()) {
+            .Some("ffmpeg $name failed ($status)\n$detail")
+        } else if (decoder && has_demux_error(out.stderr)) {
+            .Some("ffmpeg $name reported a damaged input\n$detail")
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .Some("failed waiting for ffmpeg $name")
+    }
+}
+
+priv fn fault_message(err: CliError, fault: Option<str>) -> str {
+    if fault is .Some(detail) { "${err.message}: $detail" } else { err.message.clone() }
+}
+
+// Raw frames from a child's stdout.
+linear struct Decoder {
+    priv child: std.sys.IoChild
+    // What was read past the last frame starts at `pos`.
+    priv carry: std.bytes.Bytes
+    priv pos: u64
+    // Reading failed, so the child has something to say about it.
+    priv broken: bool
+}
+
+fn Decoder.spawn(move cmd: std.sys.Command) -> Decoder needs { std.sys.Process } fails { CliError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to spawn ffmpeg decoder" }
+    }
+    Decoder { child: move child, carry: std.bytes.Bytes.with_capacity(1048576), pos: 0, broken: false }
+}
+
+fn Decoder.open(vp: view VideoProbe, in_path: str, max_frames: u64) -> Decoder needs { std.sys.Process } fails { CliError } {
+    Decoder.spawn(make_cmd("ffmpeg", decoder_args(vp, in_path, max_frames)))?
+}
+
+fn Decoder.stop(move d: Decoder) needs { std.sys.Process } {
+    let Decoder { child, .. } = move d
+    child.abort()
+}
+
+fn Decoder.fault(move d: Decoder) -> Option<str> needs { std.sys.Process } {
+    let Decoder { child, .. } = move d
+    child_fault(move child, "decoder", true)
+}
+
+// Fills `frame`, or returns false at the end of the video.
+fn Decoder.next(mut d: Decoder, mut frame: Vec<u8>) -> bool fails { CliError } {
+    let at: u64 = 0
+    while (at < frame.len()) {
+        if (d.pos == d.carry.len()) {
+            d.carry.clear()
+            d.pos = 0
+            let got = try { d.child.read_stdout_some(mut d.carry)? } catch {
+                std.sys.IoError { .. } => {
+                    d.broken = true
+                    fail CliError { message: "ffmpeg decode read failed" }
+                }
+            }
+            if (got == 0) {
+                if (at == 0) { return false }
+                d.broken = true
+                fail CliError { message: "ffmpeg decode ended inside a frame" }
+            }
+        }
+        let take = std.num.min(d.carry.len() - d.pos, frame.len() - at)
+        std.Vec.copy_from_slice(mut frame, at, d.carry.view_of(), d.pos, take)
+        d.pos += take
+        at += take
+    }
+    true
+}
+
+// Hands every frame and its index to `step` and returns how many there were. The decoder has
+// ended when this returns, whichever way it does.
+priv fn each_frame(
+    move dec: Decoder,
+    frame_bytes: u64,
+    step: (u64, [u8]) -> std.Result<(), CliError>,
+) -> u64 needs { std.sys.Process } fails { CliError } {
+    let frame = Vec.filled<u8>(frame_bytes, 0)
+    let count: u64 = 0
+    let run = try {
+        while (dec.next(mut frame)?) {
+            if step(count, frame.view_of()) is .Err(e) { fail e.clone() }
+            count += 1
+        }
+    }
+    if run is .Err(e) {
+        if (!dec.broken) {
+            dec.stop()
+            fail e.clone()
+        }
+        fail CliError { message: fault_message(e, dec.fault()) }
+    }
+    if dec.fault() is .Some(message) { fail CliError { message } }
+    if (count == 0) { fail CliError { message: "no video frames decoded" } }
+    count
+}
+
+// Takes RGBA frames on a child's stdin.
+linear struct Encoder {
+    priv child: std.sys.IoChild
+    priv broken: bool
+}
+
+fn Encoder.spawn(move cmd: std.sys.Command) -> Encoder needs { std.sys.Process } fails { CliError } {
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to spawn ffmpeg encoder" }
+    }
+    Encoder { child: move child, broken: false }
+}
+
+fn Encoder.open(vp: view VideoProbe, target: view VideoTarget, in_path: str, max_frames: u64) -> Encoder needs { std.sys.Process } fails { CliError } {
+    Encoder.spawn(make_cmd("ffmpeg", encoder_args(vp, target, in_path, max_frames)))?
+}
+
+fn Encoder.write(mut e: Encoder, frame: [u8]) fails { CliError } {
+    try { e.child.write_all(frame)? } catch {
+        std.sys.IoError { .. } => {
+            e.broken = true
+            fail CliError { message: "ffmpeg encoder write failed" }
+        }
+    }
+}
+
+// Ends the encoder after `run`, the outcome of the frames written to it: finishes the file when
+// they all went well, stops otherwise.
+fn Encoder.settle(move e: Encoder, move run: std.Result<u64, CliError>) -> u64 needs { std.sys.Process } fails { CliError } {
+    let Encoder { child, broken } = move e
+    match move run {
+        .Ok(count) => {
+            if child_fault(move child, "encoder", false) is .Some(message) { fail CliError { message } }
+            count
+        }
+        .Err(err) => {
+            if (!broken) {
+                child.abort()
+                fail err
+            }
+            fail CliError { message: fault_message(err, child_fault(move child, "encoder", false)) }
+        }
+    }
+}

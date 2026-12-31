@@ -60,7 +60,7 @@ priv fn make_synthetic_rmbg() -> Vec<u8> {
     std.Vec.put_u16_le(mut buf, 176u64 + 6u64, 0xFFFFu16) // in1_slot = -1
     std.Vec.put_u16_le(mut buf, 176u64 + 8u64, 0u16)      // out_slot = 0
     std.Vec.put_u32_le(mut buf, 176u64 + 12u64, 0u32)     // w_tensor = 0
-    std.Vec.put_u32_le(mut buf, 176u64 + 16u64, 0xFFFF_FFFFu32) // b_tensor = -1
+    std.Vec.put_u32_le(mut buf, 176u64 + 16u64, 0u32)     // b_tensor = 0
     std.Vec.put_u16_le(mut buf, 176u64 + 20u64, 3u16)
     std.Vec.put_u16_le(mut buf, 176u64 + 22u64, 3u16)
     std.Vec.put_u16_le(mut buf, 176u64 + 24u64, 1u16)
@@ -121,7 +121,7 @@ test "manifest parser accepts valid synthetic rmbg" {
     assert m.ops.len() == 1u64
     assert m.ops[0].op_type == RMBG_OP_CONV2D
     assert m.ops[0].in1_slot == -1i16
-    assert m.ops[0].b_tensor == -1i32
+    assert m.ops[0].b_tensor == 0i32
     assert m.data_start == 16384u64
 }
 
@@ -241,123 +241,30 @@ test "manifest parser rejects invalid slot and tensor refs" {
         _ => ?
     }
     assert bad_tensor
-}
 
-test "resize dimensions odd non-square and 4k" {
-    let rgb1 = std.Vec.zeroed_u8(3u64)
-    let (r1, i1) = resize_rgb_bilinear(rgb1.view_of(), 1u32, 1u32, 13u32, 7u32, ResizeMode.Stretch)
-    assert r1.len() == 13u64 * 7u64 * 3u64
-    assert i1.content_w == 13u32 && i1.content_h == 7u32
-
-    let rgb13 = std.Vec.zeroed_u8(13u64 * 7u64 * 3u64)
-    let (r2, i2) = resize_rgb_bilinear(rgb13.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Letterbox)
-    assert r2.len() == 16u64 * 16u64 * 3u64
-    assert i2.content_w == 16u32 && i2.content_h == 9u32
-
-    let rgb1080 = std.Vec.zeroed_u8(1920u64 * 1080u64 * 3u64)
-    let (r3, _) = resize_rgb_bilinear(rgb1080.view_of(), 1920u32, 1080u32, 64u32, 36u32, ResizeMode.Stretch)
-    assert r3.len() == 64u64 * 36u64 * 3u64
-
-    let rgb4k = std.Vec.zeroed_u8(3840u64 * 2160u64 * 3u64)
-    let (r4, _) = resize_rgb_bilinear(rgb4k.view_of(), 3840u32, 2160u32, 32u32, 18u32, ResizeMode.Letterbox)
-    assert r4.len() == 32u64 * 18u64 * 3u64
-}
-
-test "normalize safe on zero max_val and zero std" {
-    let rgb: Vec<u8> = Vec.new()
-    rgb.push(0u8)
-    rgb.push(128u8)
-    rgb.push(255u8)
-    let mean: [f32; 3] = [0.5, 0.5, 0.5]
-    let bad_std: [f32; 3] = [0.0, std.f32.NAN, 1.0]
-    let out_chw = normalize_rgb_imagenet(rgb.view_of(), 1u32, 1u32, 0.0, mean, bad_std, TensorLayout.Chw)
-    assert out_chw.len() == 3u64
-    for i in 0u64..3u64 {
-        assert std.f32.is_finite(out_chw[i])
+    let buf3 = make_synthetic_rmbg()
+    std.Vec.put_u32_le(mut buf3, 176u64 + 16u64, 0xFFFF_FFFFu32)
+    resign_tables_crc(mut buf3, 240u64)
+    let no_bias = try {
+        let _ = parse_manifest(buf3.view_of(), false)?
+        false
+    } catch {
+        WeightError.InvalidTensorRef { .. } => true
+        _ => ?
     }
-    let out_nhwc = normalize_rgb_imagenet(rgb.view_of(), 1u32, 1u32, 255.0, mean, [0.5, 0.5, 0.5], TensorLayout.Nhwc)
-    assert out_nhwc.len() == 3u64
-    assert std.f32.abs(out_nhwc[0] - (-1.0)) < 0.001
-    assert std.f32.abs(out_nhwc[2] - 1.0) < 0.001
-}
+    assert no_bias
 
-test "sanitize alpha adversarial floats" {
-    let adv: Vec<f32> = Vec.new()
-    adv.push(std.f32.NAN)
-    adv.push(std.f32.INFINITY)
-    adv.push(std.f32.NEG_INFINITY)
-    adv.push(-0.0)
-    adv.push(1e30)
-    adv.push(-1e30)
-    adv.push(0.0)
-    adv.push(1.0)
-
-    let raw = sanitize_alpha_u8(adv.view_of(), AlphaOptions { apply_sigmoid: false, stretch: false })
-    assert raw.len() == 8u64
-    assert raw[0] == 0u8
-    assert raw[1] == 0u8
-    assert raw[2] == 0u8
-    assert raw[3] == 0u8
-    assert raw[4] == 255u8
-    assert raw[5] == 0u8
-    assert raw[6] == 0u8
-    assert raw[7] == 255u8
-
-    let sig = sanitize_alpha_u8(adv.view_of(), AlphaOptions { apply_sigmoid: true, stretch: true })
-    assert sig.len() == 8u64
-    assert sig[0] == 0u8
-    assert sig[1] == 0u8
-    assert sig[2] == 0u8
-    assert sig[4] == 255u8
-    assert sig[5] == 0u8
-
-    let tiny: Vec<f32> = Vec.new()
-    tiny.push(0.0001)
-    tiny.push(0.0005)
-    let suppressed = sanitize_alpha_u8(tiny.view_of(), AlphaOptions { apply_sigmoid: false, stretch: true })
-    assert suppressed[0] == 0u8 && suppressed[1] == 0u8
-
-    let flat: Vec<f32> = Vec.new()
-    flat.push(0.5)
-    flat.push(0.5)
-    let flat_out = sanitize_alpha_u8(flat.view_of(), AlphaOptions { apply_sigmoid: false, stretch: true })
-    assert flat_out[0] == 128u8 && flat_out[1] == 128u8
-}
-
-test "compositing invariants" {
-    let rgb: Vec<u8> = Vec.new()
-    // 3 pixels: (200, 100, 50), (200, 100, 50), (200, 100, 50)
-    for _ in 0u64..3u64 {
-        rgb.push(200u8)
-        rgb.push(100u8)
-        rgb.push(50u8)
+    let buf4 = make_synthetic_rmbg()
+    std.Vec.put_u16_le(mut buf4, 176u64, RMBG_OP_ADD)
+    resign_tables_crc(mut buf4, 240u64)
+    let one_input = try {
+        let _ = parse_manifest(buf4.view_of(), false)?
+        false
+    } catch {
+        WeightError.InvalidSlotRef { .. } => true
+        _ => ?
     }
-    let alpha: Vec<u8> = Vec.new()
-    alpha.push(0u8)
-    alpha.push(128u8)
-    alpha.push(255u8)
-
-    let tr = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.Transparent)
-    assert tr.len() == 12u64
-    assert tr[0] == 200u8 && tr[1] == 100u8 && tr[2] == 50u8 && tr[3] == 0u8
-    assert tr[4] == 200u8 && tr[7] == 128u8
-    assert tr[8] == 200u8 && tr[11] == 255u8
-
-    let solid = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.SolidRgb { r: 20u8, g: 40u8, b: 60u8 })
-    assert solid[0] == 20u8 && solid[1] == 40u8 && solid[2] == 60u8 && solid[3] == 255u8
-    let mid_r = solid[4].to_i32()
-    assert mid_r >= 109i32 && mid_r <= 111i32
-    assert solid[7] == 255u8
-    assert solid[8] == 200u8 && solid[9] == 100u8 && solid[10] == 50u8 && solid[11] == 255u8
-
-    let bg_rgba: Vec<u8> = Vec.new()
-    bg_rgba.push(10u8)
-    bg_rgba.push(20u8)
-    bg_rgba.push(30u8)
-    bg_rgba.push(128u8)
-    let bg_out = composite_rgba(rgb.view_of(), alpha.view_of(), 3u32, 1u32, BgMode.Background { rgba: bg_rgba, w: 1u32, h: 1u32 })
-    assert bg_out[0] == 10u8 && bg_out[1] == 20u8 && bg_out[2] == 30u8 && bg_out[3] == 255u8
-    assert bg_out[8] == 200u8 && bg_out[11] == 255u8
+    assert one_input
 }
 
 test "feathering preserves constant masks and bounds" {
@@ -377,73 +284,6 @@ test "feathering preserves constant masks and bounds" {
     assert blurred[4u64 * 9u64 + 4u64] > 0u8
     assert blurred[4u64 * 9u64 + 4u64] < 255u8
     assert blurred[0] == 0u8
-}
-
-test "temporal scheduler invariants" {
-    let s = TemporalScheduler.new(5u64, 0.05, 0.30, 0.10)
-    // Frame 0 is always FullInference
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
-    // Zero-diff consecutive frames return DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    // Frame 5 hits max_keyframe_interval (5 - 0 >= 5)
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.FullInference
-    // High max_block_diff scene cut forces FullInference
-    assert s.decide(0.01, 0.0, 0.35) == FrameAction.FullInference
-    // High mean_diff scene cut forces FullInference
-    assert s.decide(0.40, 0.0, 0.0) == FrameAction.FullInference
-    // Manual keyframe promotion adjusts counters without double-counting
-    assert s.decide(0.0, 0.0, 0.0) == FrameAction.DeltaRefine
-    s.mark_keyframe()
-    let kf_after = s.total_keyframes()
-    s.mark_keyframe()
-    assert s.total_keyframes() == kf_after
-    assert s.total_keyframes() == 5u64
-    assert s.total_skipped() == 4u64
-}
-
-test "metrics iou mae and jsonl" {
-    let empty: [u8] = []
-    assert compute_iou(empty, empty, 128u8) == 1.0
-    assert compute_mae(empty, empty) == 0.0
-
-    let a: Vec<u8> = Vec.new()
-    let b: Vec<u8> = Vec.new()
-    let c: Vec<u8> = Vec.new()
-    a.push(255u8)
-    a.push(0u8)
-    b.push(255u8)
-    b.push(0u8)
-    c.push(0u8)
-    c.push(255u8)
-
-    assert compute_iou(a.view_of(), b.view_of(), 128u8) == 1.0
-    assert compute_mae(a.view_of(), b.view_of()) == 0.0
-    assert compute_iou(a.view_of(), c.view_of(), 128u8) == 0.0
-    assert compute_mae(a.view_of(), c.view_of()) == 1.0
-
-    let half: Vec<u8> = Vec.new()
-    half.push(255u8)
-    half.push(255u8)
-    let m = compute_mae(a.view_of(), half.view_of())
-    assert m > 0.499 && m < 0.501
-
-    let rec = BenchRecord {
-        name: "01_portrait_hair.jpg",
-        w: 2967u32,
-        h: 2278u32,
-        latency_ms: 12.5,
-        iou: 0.99,
-        mae: 0.01,
-        keyframes: 1u64,
-        skipped: 0u64,
-        backend: "metal",
-    }
-    let line = format_bench_jsonl(rec)
-    assert line.contains("\"name\":\"01_portrait_hair.jpg\"")
-    assert line.contains("\"backend\":\"metal\"")
 }
 
 test "image_io png roundtrip and bad magic" {
@@ -513,22 +353,6 @@ test "manifest parser rejects bad version and bad file alignment" {
     assert bad_align
 }
 
-test "resize_rgb_bilinear_f32 chw and nhwc lengths" {
-    let rgb = std.Vec.zeroed_u8(13u64 * 7u64 * 3u64)
-    let mean: [f32; 3] = [0.5, 0.5, 0.5]
-    let std_v: [f32; 3] = [1.0, 1.0, 1.0]
-    let (chw, i1) = resize_rgb_bilinear_f32(rgb.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Stretch, TensorLayout.Chw, mean, std_v)
-    assert chw.len() == 16u64 * 16u64 * 3u64
-    assert i1.pad_x == 0u32 && i1.pad_y == 0u32
-    let (nhwc, i2) = resize_rgb_bilinear_f32(rgb.view_of(), 13u32, 7u32, 16u32, 16u32, ResizeMode.Letterbox, TensorLayout.Nhwc, mean, std_v)
-    assert nhwc.len() == 16u64 * 16u64 * 3u64
-    assert i2.pad_y > 0u32
-    for i in 0u64..chw.len() {
-        assert std.f32.is_finite(chw[i])
-        assert std.f32.is_finite(nhwc[i])
-    }
-}
-
 test "image_io gray roundtrip rgb decode and pixel limit" {
     let gray: Vec<u8> = Vec.new()
     gray.push(0u8)
@@ -554,11 +378,287 @@ test "image_io gray roundtrip rgb decode and pixel limit" {
     assert back_rgba.len() == 16u64 && back_rgba[3] == 255u8 && back_rgba[15] == 255u8
 }
 
-test "temporal scheduler record_full_frame" {
-    let s = TemporalScheduler.new(15u64, 0.045, 0.15, 0.065)
-    s.record_full_frame()
-    s.record_full_frame()
-    s.record_full_frame()
-    assert s.total_keyframes() == 3u64
-    assert s.total_skipped() == 0u64
+priv fn exif_tiff(orientation: u8, big: bool) -> Vec<u8> {
+    let le: Vec<u8> = [
+        0x49u8, 0x49u8, 42u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+        1u8, 0u8,
+        0x12u8, 0x01u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, orientation, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let be: Vec<u8> = [
+        0x4Du8, 0x4Du8, 0u8, 42u8, 0u8, 0u8, 0u8, 8u8,
+        0u8, 1u8,
+        0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, orientation, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    if big { be } else { le }
+}
+
+priv fn append(mut to: Vec<u8>, from: [u8]) {
+    for i in 0u64..from.len() {
+        to.push(from[i])
+    }
+}
+
+priv fn append_exif_header(mut to: Vec<u8>) {
+    let h: Vec<u8> = [0x45u8, 0x78u8, 0x69u8, 0x66u8, 0u8, 0u8]
+    append(mut to, h.view_of())
+}
+
+priv fn exif_jpeg(orientation: u8, big: bool) -> Vec<u8> {
+    // SOI, an unrelated APP0, a fill byte, then the Exif APP1.
+    let out: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0u8, 4u8, 1u8, 2u8, 0xFFu8, 0xFFu8, 0xE1u8, 0u8, 34u8]
+    append_exif_header(mut out)
+    append(mut out, exif_tiff(orientation, big).view_of())
+    out.push(0xFFu8)
+    out.push(0xD9u8)
+    out
+}
+
+priv fn exif_png(orientation: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 26u8, 0x65u8, 0x58u8, 0x49u8, 0x66u8]
+    append(mut out, exif_tiff(orientation, true).view_of())
+    for _ in 0u64..4u64 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn exif_webp(orientation: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 50u8, 0u8, 0u8, 0u8, 0x57u8, 0x45u8, 0x42u8, 0x50u8, 0x45u8, 0x58u8, 0x49u8, 0x46u8, 32u8, 0u8, 0u8, 0u8]
+    append_exif_header(mut out)
+    append(mut out, exif_tiff(orientation, false).view_of())
+    out
+}
+
+test "exif orientation reads all eight values from jpeg, png and webp" {
+    for o in 1u8..=8u8 {
+        assert exif_orientation(exif_jpeg(o, false).view_of()) == o.to_u32()
+        assert exif_orientation(exif_jpeg(o, true).view_of()) == o.to_u32()
+        assert exif_orientation(exif_png(o).view_of()) == o.to_u32()
+        assert exif_orientation(exif_webp(o).view_of()) == o.to_u32()
+    }
+}
+
+test "exif orientation survives truncated and hostile input" {
+    let full: Vec<Vec<u8>> = [exif_jpeg(6u8, false), exif_png(6u8), exif_webp(6u8)]
+    for k in 0u64..full.len() {
+        for n in 0u64..full[k].len() {
+            let got = exif_orientation(full[k].view_of()[0u64..n])
+            assert got == 1u32 || got == 6u32
+        }
+        // Every single-byte corruption must yield a legal value without trapping.
+        for i in 0u64..full[k].len() {
+            let bad = full[k].clone()
+            bad[i] = 0xFFu8
+            let got = exif_orientation(bad.view_of())
+            assert got >= 1u32 && got <= 8u32
+        }
+    }
+    assert exif_orientation(exif_jpeg(0u8, false).view_of()) == 1u32
+    assert exif_orientation(exif_jpeg(9u8, false).view_of()) == 1u32
+    // IFD offset (tiff byte 4, file byte 23) far past the segment.
+    let far = exif_jpeg(6u8, false)
+    std.Vec.put_u32_le(mut far, 23u64, 0xFFFF_FFFFu32)
+    assert exif_orientation(far.view_of()) == 1u32
+    // Entry count of 65535 with the orientation tag replaced, so the walk must stop on bounds.
+    let many = exif_jpeg(6u8, false)
+    std.Vec.put_u16_le(mut many, 27u64, 0xFFFFu16)
+    std.Vec.put_u16_le(mut many, 29u64, 0u16)
+    assert exif_orientation(many.view_of()) == 1u32
+    let huge = exif_webp(6u8)
+    std.Vec.put_u32_le(mut huge, 16u64, 0xFFFF_FFFFu32)
+    assert exif_orientation(huge.view_of()) == 1u32
+}
+
+test "orient_rgba maps every orientation" {
+    // 3x2 image labelled 0..5 in the red channel.
+    let want: Vec<[u8; 6]> = [
+        [0u8, 1u8, 2u8, 3u8, 4u8, 5u8],
+        [2u8, 1u8, 0u8, 5u8, 4u8, 3u8],
+        [5u8, 4u8, 3u8, 2u8, 1u8, 0u8],
+        [3u8, 4u8, 5u8, 0u8, 1u8, 2u8],
+        [0u8, 3u8, 1u8, 4u8, 2u8, 5u8],
+        [3u8, 0u8, 4u8, 1u8, 5u8, 2u8],
+        [5u8, 2u8, 4u8, 1u8, 3u8, 0u8],
+        [2u8, 5u8, 1u8, 4u8, 0u8, 3u8],
+    ]
+    for o in 1u32..=8u32 {
+        let px = std.Vec.zeroed_u8(24u64)
+        for i in 0u64..6u64 {
+            px[i * 4u64] = i.to_u8()
+        }
+        let out = orient_rgba(RgbaImage { w: 3u32, h: 2u32, pixels: px }, o)
+        assert out.w == (if o >= 5u32 { 2u32 } else { 3u32 })
+        assert out.h == (if o >= 5u32 { 3u32 } else { 2u32 })
+        for i in 0u64..6u64 {
+            assert out.pixels[i * 4u64] == want[(o - 1u32).to_u64()][i]
+        }
+    }
+}
+
+priv fn opts_of(trim: bool, pad: u32, percent: bool, cw: u32, ch: u32, shadow: f32) -> ProductOptions {
+    ProductOptions { trim, pad, pad_percent: percent, canvas_w: cw, canvas_h: ch, shadow_opacity: shadow }
+}
+
+// A w x h transparent image with an opaque red block.
+priv fn block_image(w: u32, h: u32, b: Box) -> Vec<u8> {
+    let px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in b.y.to_u64()..(b.y + b.h).to_u64() {
+        for x in b.x.to_u64()..(b.x + b.w).to_u64() {
+            let d = (y * w.to_u64() + x) * 4u64
+            px[d] = 200u8
+            px[d + 3u64] = 255u8
+        }
+    }
+    px
+}
+
+test "alpha bounds ignore faint noise and report an empty matte" {
+    let px = block_image(10u32, 8u32, Box { x: 2u32, y: 3u32, w: 4u32, h: 2u32 })
+    px[3] = SUBJECT_ALPHA
+    assert alpha_bounds(px.view_of(), 10u32, 8u32) == .Some(Box { x: 2u32, y: 3u32, w: 4u32, h: 2u32 })
+    assert alpha_bounds(std.Vec.zeroed_u8(16u64).view_of(), 2u32, 2u32).is_none()
+}
+
+test "layout for trim, pad and canvas" {
+    let b: Option<Box> = .Some(Box { x: 10u32, y: 20u32, w: 40u32, h: 20u32 })
+    let t = plan_layout(100u32, 100u32, b, opts_of(true, 0u32, false, 0u32, 0u32, 0.0))?
+    assert t.out_w == 40u32 && t.out_h == 20u32 && t.src.x == 10u32 && t.dst.x == 0u32
+    let p = plan_layout(100u32, 100u32, b, opts_of(true, 10u32, true, 0u32, 0u32, 0.0))?
+    assert p.out_w == 48u32 && p.out_h == 28u32 && p.dst.x == 4u32 && p.dst.y == 4u32
+    let framed = plan_layout(100u32, 100u32, b, opts_of(false, 5u32, false, 0u32, 0u32, 0.0))?
+    assert framed.out_w == 110u32 && framed.src.w == 100u32 && framed.dst.x == 5u32
+    // Upscales to fill the width left by the margin, centered.
+    let c = plan_layout(100u32, 100u32, b, opts_of(false, 10u32, false, 100u32, 100u32, 0.0))?
+    assert c.out_w == 100u32 && c.out_h == 100u32
+    assert c.dst == Box { x: 10u32, y: 30u32, w: 80u32, h: 40u32 }
+    // A shadow gets room on every side of a trimmed subject, and on a canvas.
+    let s = plan_layout(100u32, 100u32, b, opts_of(true, 0u32, false, 0u32, 0u32, 0.3))?
+    assert s.dst.x == shadow_reach(40u32) && s.out_w == 40u32 + 2u32 * shadow_reach(40u32)
+    let cs = plan_layout(100u32, 100u32, b, opts_of(false, 0u32, false, 400u32, 400u32, 0.3))?
+    assert cs.dst.w < 400u32 && cs.dst.x >= shadow_reach(cs.dst.w)
+    assert cs.dst.x * 2u32 + cs.dst.w <= 400u32 && (400u32 - cs.dst.w) / 2u32 == cs.dst.x
+}
+
+test "layout with an empty matte and impossible padding" {
+    let none: Option<Box> = .None
+    let t = plan_layout(30u32, 20u32, none, opts_of(true, 0u32, false, 0u32, 0u32, 0.3))?
+    assert t.out_w == 30u32 && t.out_h == 20u32 && t.shadow_radius == 0u32
+    let c = plan_layout(30u32, 20u32, none, opts_of(false, 0u32, false, 64u32, 64u32, 0.3))?
+    assert c.out_w == 64u32 && c.dst.w == 0u32
+    let tight = try {
+        let _ = plan_layout(30u32, 20u32, none, opts_of(false, 32u32, false, 64u32, 64u32, 0.0))?
+        false
+    } catch {
+        ImageError.InvalidDimensions => true
+        _ => ?
+    }
+    assert tight
+}
+
+test "product compositing layers backdrop, shadow, then subject" {
+    let px = block_image(40u32, 40u32, Box { x: 0u32, y: 0u32, w: 40u32, h: 40u32 })
+    let white = Background.Solid { r: 255u8, g: 255u8, b: 255u8 }
+    let out = render_product(px.view_of(), 40u32, 40u32, white, opts_of(true, 10u32, false, 0u32, 0u32, 0.5))?
+    assert out.w == 60u32 && out.h == 60u32
+    // Corner is backdrop, the middle is the untouched subject over the shadow.
+    assert out.pixels[0] == 255u8 && out.pixels[3] == 255u8
+    let mid = (30u64 * 60u64 + 30u64) * 4u64
+    assert out.pixels[mid] == 200u8 && out.pixels[mid + 1u64] == 0u8
+    // Just below the subject the shadow darkens the backdrop.
+    let below = (50u64 * 60u64 + 30u64) * 4u64
+    assert out.pixels[below] < 230u8 && out.pixels[below + 3u64] == 255u8
+
+    let clear = render_product(px.view_of(), 40u32, 40u32, Background.Transparent, opts_of(true, 10u32, false, 0u32, 0u32, 0.5))?
+    assert clear.pixels[3] == 0u8
+    assert clear.pixels[below] == 0u8 && clear.pixels[below + 3u64] > 0u8 && clear.pixels[below + 3u64] < 140u8
+    assert clear.pixels[mid + 3u64] == 255u8
+}
+
+test "canvas fill covers padding and hidden colour never bleeds when scaling" {
+    // Green hides under zero alpha around a red block.
+    let px = block_image(16u32, 16u32, Box { x: 4u32, y: 4u32, w: 8u32, h: 8u32 })
+    for i in 0u64..256u64 {
+        if px[i * 4u64 + 3u64] == 0u8 {
+            px[i * 4u64 + 1u64] = 255u8
+        }
+    }
+    let out = render_product(px.view_of(), 16u32, 16u32, Background.Transparent, opts_of(false, 0u32, false, 40u32, 20u32, 0.0))?
+    assert out.w == 40u32 && out.h == 20u32
+    for i in 0u64..800u64 {
+        assert out.pixels[i * 4u64 + 1u64] == 0u8
+    }
+    let blue = Background.Solid { r: 0u8, g: 0u8, b: 255u8 }
+    let filled = render_product(px.view_of(), 16u32, 16u32, blue, opts_of(false, 0u32, false, 40u32, 20u32, 0.0))?
+    assert filled.pixels[2] == 255u8 && filled.pixels[3] == 255u8
+    let art: Vec<u8> = [9u8, 8u8, 7u8, 0u8]
+    let photo = Background.Image { rgba: art, w: 1u32, h: 1u32 }
+    let over = render_product(px.view_of(), 16u32, 16u32, photo, opts_of(false, 3u32, false, 0u32, 0u32, 0.0))?
+    assert over.w == 22u32 && over.pixels[0] == 9u8 && over.pixels[3] == 255u8
+}
+
+test "rendering an empty matte yields only the backdrop" {
+    let px = std.Vec.zeroed_u8(8u64 * 8u64 * 4u64)
+    let white = Background.Solid { r: 255u8, g: 255u8, b: 255u8 }
+    let kept = render_product(px.view_of(), 8u32, 8u32, white, opts_of(true, 0u32, false, 0u32, 0u32, 0.35))?
+    assert kept.w == 8u32 && kept.h == 8u32 && kept.pixels[0] == 255u8
+    let sized = render_product(px.view_of(), 8u32, 8u32, white, opts_of(false, 0u32, false, 20u32, 10u32, 0.35))?
+    assert sized.w == 20u32 && sized.h == 10u32
+    for i in 0u64..800u64 {
+        assert sized.pixels[i] == 255u8
+    }
+}
+
+test "cover_box crops to the target aspect" {
+    assert cover_box(200u32, 100u32, 50u32, 50u32) == Box { x: 50u32, y: 0u32, w: 100u32, h: 100u32 }
+    assert cover_box(100u32, 200u32, 50u32, 50u32) == Box { x: 0u32, y: 50u32, w: 100u32, h: 100u32 }
+}
+
+test "webp encode is lossless, including colour under zero alpha" {
+    let px: Vec<u8> = [1u8, 2u8, 3u8, 0u8, 250u8, 128u8, 7u8, 200u8]
+    let data = encode_webp_rgba(px.view_of(), 2u32, 1u32)?
+    let back = decode_rgba(data.view_of(), 0u64)?
+    assert back.w == 2u32 && back.h == 1u32
+    for i in 0u64..8u64 {
+        assert back.pixels[i] == px[i]
+    }
+    let wide = std.Vec.zeroed_u8(16385u64 * 4u64)
+    let limited = try {
+        let _ = encode_webp_rgba(wide.view_of(), 16385u32, 1u32)?
+        false
+    } catch {
+        ImageError.PixelLimit { .. } => true
+        _ => ?
+    }
+    assert limited
+}
+
+test "jpeg encode keeps flat colour and reports the side limit" {
+    let px: Vec<u8> = std.Vec.zeroed_u8(16u64 * 16u64 * 4u64)
+    for i in 0u64..256u64 {
+        px[i * 4u64] = 200u8
+        px[i * 4u64 + 1u64] = 30u8
+        px[i * 4u64 + 2u64] = 90u8
+        px[i * 4u64 + 3u64] = 255u8
+    }
+    let data = encode_jpeg_rgba(px.view_of(), 16u32, 16u32, 92u32)?
+    assert data[0] == 0xFFu8 && data[1] == 0xD8u8
+    let back = decode_rgba(data.view_of(), 0u64)?
+    assert back.w == 16u32 && back.h == 16u32
+    for i in 0u64..back.pixels.len() {
+        let d = back.pixels[i].to_i32() - px[i].to_i32()
+        assert d >= -3 && d <= 3
+    }
+    let wide: Vec<u8> = std.Vec.zeroed_u8(65536u64 * 4u64)
+    let limited = try {
+        let _ = encode_jpeg_rgba(wide.view_of(), 65536u32, 1u32, 92u32)?
+        false
+    } catch {
+        ImageError.PixelLimit { .. } => true
+        ImageError.Malformed => false
+        ImageError.Unsupported => false
+        ImageError.InvalidDimensions => false
+    }
+    assert limited
 }

@@ -1,0 +1,404 @@
+namespace rmbg.matting
+
+// Cutouts and videos against an engine that needs no GPU. Its "model" takes the red channel as
+// the matte, and its feathering spreads the matte one pixel sideways.
+
+priv struct FakeState {
+    calls: Vec<str>
+    diffs: Vec<rmbg.metal.DiffStats>
+    // Frames narrower than this get an empty matte.
+    blind_below: u32
+    // The call to fail, by name.
+    broken: str
+}
+
+priv service FakeControl {
+    // The calls so far, without their arguments' pixels.
+    fn calls() -> Vec<str>
+    fn blind_below(w: u32)
+    fn break_call(name: str)
+    // What `diff` answers, in order. Without an answer left it says nothing changed.
+    fn answer_diff(mean: f32, edge: f32, bad: f32, uncertain: f32)
+}
+
+priv fn fake_composite(frame: view rmbg.metal.Frame, bg: view rmbg.core.Background, feather: u32, want: rmbg.metal.Want, matte: [u8], mut out: rmbg.metal.Output) {
+    let w = frame.w.to_u64()
+    let ch = frame.channels.to_u64()
+    let n = w * frame.h.to_u64()
+    let alpha = std.Vec.zeroed_u8(n)
+    for i in 0u64..n {
+        alpha[i] = matte[i]
+        if feather > 0 {
+            if i % w > 0 && matte[i - 1] > alpha[i] { alpha[i] = matte[i - 1] }
+            if i % w + 1 < w && matte[i + 1] > alpha[i] { alpha[i] = matte[i + 1] }
+        }
+    }
+    out.rgba = std.Vec.zeroed_u8(if want.rgba { n * 4 } else { 0 })
+    if want.rgba {
+        for i in 0u64..n {
+            for c in 0u64..3u64 { out.rgba[i * 4 + c] = frame.pixels[i * ch + c] }
+            out.rgba[i * 4 + 3] = alpha[i]
+            if !(bg is .Transparent) {
+                out.rgba[i * 4 + 3] = 255
+                if alpha[i] < 128 {
+                    // Solid paints its colour; a blurred photo keeps the pixel.
+                    if bg is .Solid { r, g, b } {
+                        out.rgba[i * 4] = r
+                        out.rgba[i * 4 + 1] = g
+                        out.rgba[i * 4 + 2] = b
+                    }
+                }
+            }
+        }
+    }
+    out.alpha = if want.alpha { alpha } else { [] }
+    out.gpu_ms = 1.0
+}
+
+priv fn describe(name: str, frame: view rmbg.metal.Frame, bg: view rmbg.core.Background, fx: rmbg.metal.Effects, want: rmbg.metal.Want) -> str {
+    let line = "$name ${frame.w}x${frame.h}"
+    if !(bg is .Transparent) { line = "$line bg" }
+    if fx.feather > 0 { line = "$line feather" }
+    if fx.decontaminate { line = "$line decontaminate" }
+    if fx.refine_edges { line = "$line edges" }
+    if want.rgba { line = "$line rgba" }
+    if want.alpha { line = "$line alpha" }
+    line
+}
+
+priv layer FakeEngine: rmbg.metal.Engine, FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState { calls: [], diffs: [], blind_below: 0, broken: "" })
+
+    fn infer(frame: view rmbg.metal.Frame, bg: view rmbg.core.Background, fx: rmbg.metal.Effects, want: rmbg.metal.Want, keyframe: bool, mut out: rmbg.metal.Output) fails { rmbg.metal.MetalError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let line = describe("infer", frame, bg, fx, want)
+            s.calls.push(if keyframe { "$line keyframe" } else { line })
+            if s.broken == "infer" { fail rmbg.metal.MetalError { code: -4, message: "fake infer" } }
+            let ch = frame.channels.to_u64()
+            let matte = std.Vec.zeroed_u8(frame.pixels.len() / ch)
+            if frame.w >= s.blind_below {
+                for i in 0u64..matte.len() { matte[i] = frame.pixels[i * ch] }
+            }
+            fake_composite(frame, bg, fx.feather, want, matte.view_of(), mut out)
+        })
+    }
+
+    fn composite(frame: view rmbg.metal.Frame, bg: view rmbg.core.Background, fx: rmbg.metal.Effects, want: rmbg.metal.Want, matte: [u8], mut out: rmbg.metal.Output) fails { rmbg.metal.MetalError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.calls.push(describe("composite", frame, bg, fx, want))
+            if s.broken == "composite" { fail rmbg.metal.MetalError { code: -4, message: "fake composite" } }
+            fake_composite(frame, bg, fx.feather, want, matte, mut out)
+        })
+    }
+
+    fn diff(frame: view rmbg.metal.Frame) -> rmbg.metal.DiffStats fails { rmbg.metal.MetalError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.calls.push("diff ${frame.w}x${frame.h}")
+            if s.broken == "diff" { fail rmbg.metal.MetalError { code: -2, message: "fake diff" } }
+            s.diffs.remove(0) ?? rmbg.metal.DiffStats { mean_residual: 0.0, edge_residual: 0.0, bad_fraction: 0.0, uncertain_fraction: 0.0, gpu_ms: 0.5 }
+        })
+    }
+
+    fn refine(frame: view rmbg.metal.Frame, bg: view rmbg.core.Background, fx: rmbg.metal.Effects, want: rmbg.metal.Want, mut out: rmbg.metal.Output) fails { rmbg.metal.MetalError } {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.calls.push(describe("refine", frame, bg, fx, want))
+            if s.broken == "refine" { fail rmbg.metal.MetalError { code: -4, message: "fake refine" } }
+            out.gpu_ms = 0.25
+        })
+    }
+
+    fn start_video(smooth_cut: f32) fails { rmbg.metal.MetalError } {
+        std.sync.Shared.with_mutex(state, { mut s => s.calls.push("start smooth=$smooth_cut") })
+    }
+
+    fn info() -> rmbg.metal.EngineInfo fails { rmbg.metal.MetalError } {
+        rmbg.metal.EngineInfo { device: "fake", weights_bytes: 0, arena_bytes: 0 }
+    }
+
+    fn peak_rss_bytes() -> u64 { 0 }
+
+    fn calls() -> Vec<str> { std.sync.Shared.with_mutex(state, { mut s => s.calls.clone() }) }
+    fn blind_below(w: u32) { std.sync.Shared.with_mutex(state, { mut s => s.blind_below = w }) }
+    fn break_call(name: str) { std.sync.Shared.with_mutex(state, { mut s => s.broken = name.clone() }) }
+    fn answer_diff(mean: f32, edge: f32, bad: f32, uncertain: f32) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.diffs.push(rmbg.metal.DiffStats { mean_residual: mean, edge_residual: edge, bad_fraction: bad, uncertain_fraction: uncertain, gpu_ms: 0.5 })
+        })
+    }
+}
+
+// Opaque green with red blocks, which the fake model takes for subjects.
+priv fn photo_of(w: u32, h: u32, blocks: [rmbg.core.Box]) -> rmbg.core.RgbaImage {
+    let px = std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    for i in 0u64..px.len() / 4 {
+        px[i * 4 + 1] = 90
+        px[i * 4 + 3] = 255
+    }
+    for b in blocks {
+        for y in b.y.to_u64()..(b.y + b.h).to_u64() {
+            for x in b.x.to_u64()..(b.x + b.w).to_u64() {
+                px[(y * w.to_u64() + x) * 4] = 255
+            }
+        }
+    }
+    rmbg.core.RgbaImage { w, h, pixels: px }
+}
+
+priv fn plain(focus: Focus) -> CutoutOptions {
+    CutoutOptions {
+        bg: rmbg.core.Background.Transparent,
+        fx: rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges: false },
+        focus,
+        product: .None,
+        want_alpha: false,
+    }
+}
+
+priv fn alpha_at(image: view rmbg.core.RgbaImage, x: u64, y: u64) -> u8 {
+    image.pixels[(y * image.w.to_u64() + x) * 4 + 3]
+}
+
+priv const TRIM: rmbg.core.ProductOptions = rmbg.core.ProductOptions { trim: true, pad: 0, pad_percent: false, canvas_w: 0, canvas_h: 0, shadow_opacity: 0.0 }
+
+test "a whole photo takes one engine call" {
+    provide { FakeEngine } {
+        let photo = photo_of(40, 30, [rmbg.core.Box { x: 10, y: 5, w: 8, h: 6 }])
+        let cut = cut_out(photo, plain(Focus.Whole))?
+        assert cut.image.w == 40u32 && cut.image.h == 30u32
+        assert alpha_at(cut.image, 10, 5) == 255u8 && alpha_at(cut.image, 9, 5) == 0u8
+        assert cut.alpha.is_empty() && cut.zoom_note.is_none() && cut.clipped.is_none() && !cut.no_subject
+        assert cut.gpu_ms == 1.0
+        assert FakeControl.calls() == ["infer 40x30 rgba"]
+    }
+}
+
+test "an area keeps its subject only, and feathering stays inside" {
+    provide { FakeEngine } {
+        let photo = photo_of(100, 50, [rmbg.core.Box { x: 20, y: 10, w: 20, h: 20 }, rmbg.core.Box { x: 70, y: 10, w: 10, h: 20 }])
+        let opts = plain(Focus.Area { area: Region { x: 20, y: 0, w: 20, h: 40 } })
+        opts.bg = rmbg.core.Background.Solid { r: 1, g: 2, b: 3 }
+        opts.fx.feather = 2
+        opts.fx.refine_edges = true
+        opts.want_alpha = true
+        let cut = cut_out(photo, opts)?
+        assert cut.clipped.is_none()
+        assert cut.alpha[15 * 100 + 20] == 255u8
+        // One pixel outside the area the feathered matte is put back to nothing.
+        assert cut.alpha[15 * 100 + 19] == 0u8 && cut.alpha[15 * 100 + 75] == 0u8
+        assert cut.image.pixels[(15 * 100 + 19) * 4] == 1u8
+        assert cut.gpu_ms == 3.0
+        assert FakeControl.calls() == [
+            "infer 24x44 edges alpha",
+            "composite 100x50 bg feather edges rgba alpha",
+            "composite 100x50 bg edges rgba alpha",
+        ]
+    }
+}
+
+test "an area is clipped to the photo or refused" {
+    provide { FakeEngine } {
+        let photo = photo_of(40, 30, [])
+        let cut = cut_out(photo, plain(Focus.Area { area: Region { x: -5, y: 20, w: 15, h: 40 } }))?
+        assert cut.clipped == .Some(rmbg.core.Box { x: 0, y: 20, w: 10, h: 10 })
+        let outside = try {
+            let _ = cut_out(photo, plain(Focus.Area { area: Region { x: 40, y: 0, w: 5, h: 5 } }))?
+            false
+        } catch {
+            CutoutError.AreaOutside => true
+            _ => ?
+        }
+        assert outside
+    }
+}
+
+test "zoom runs a second pass on a small subject" {
+    provide { FakeEngine } {
+        let photo = photo_of(600, 400, [rmbg.core.Box { x: 100, y: 100, w: 40, h: 40 }])
+        let cut = cut_out(photo, plain(Focus.Zoom))?
+        assert cut.zoom_note == .Some("applied, crop 128x128+56+56")
+        assert alpha_at(cut.image, 110, 110) == 255u8 && alpha_at(cut.image, 99, 99) == 0u8
+        assert cut.gpu_ms == 3.0
+        assert FakeControl.calls() == ["infer 600x400 rgba alpha", "infer 128x128 alpha", "composite 600x400 rgba"]
+    }
+}
+
+test "zoom falls back to the first pass" {
+    // A subject that already fills the frame.
+    provide { FakeEngine } {
+        let photo = photo_of(200, 200, [rmbg.core.Box { x: 20, y: 20, w: 150, h: 150 }])
+        let cut = cut_out(photo, plain(Focus.Zoom))?
+        assert cut.zoom_note == .Some("skipped, subject 150x150 is large enough")
+        assert FakeControl.calls() == ["infer 200x200 rgba alpha"]
+        assert cut.gpu_ms == 1.0
+    }
+    // No subject at all, and feathering asked for.
+    provide { FakeEngine } {
+        let opts = plain(Focus.Zoom)
+        opts.fx.feather = 3
+        let cut = cut_out(photo_of(200, 200, []), opts)?
+        assert cut.zoom_note == .Some("skipped, no subject")
+        assert FakeControl.calls() == ["infer 200x200 alpha", "composite 200x200 feather rgba"]
+    }
+    // A second pass that loses the subject.
+    provide { FakeEngine } {
+        FakeControl.blind_below(500)
+        let photo = photo_of(600, 400, [rmbg.core.Box { x: 100, y: 100, w: 40, h: 40 }])
+        let cut = cut_out(photo, plain(Focus.Zoom))?
+        assert cut.zoom_note is .Some(note) && note.starts_with("rejected")
+        assert alpha_at(cut.image, 110, 110) == 255u8
+        assert FakeControl.calls().len() == 2u64
+    }
+}
+
+test "products lay the backdrop under a transparent cutout" {
+    provide { FakeEngine } {
+        let opts = plain(Focus.Whole)
+        opts.bg = rmbg.core.Background.Solid { r: 7, g: 8, b: 9 }
+        opts.product = .Some(TRIM)
+        let cut = cut_out(photo_of(40, 30, [rmbg.core.Box { x: 10, y: 5, w: 8, h: 6 }]), opts)?
+        assert cut.image.w == 8u32 && cut.image.h == 6u32 && !cut.no_subject
+        assert FakeControl.calls() == ["infer 40x30 rgba"]
+        let empty = cut_out(photo_of(40, 30, []), opts)?
+        assert empty.no_subject
+    }
+}
+
+test "trimming on a blurred backdrop crops the engine's composite" {
+    provide { FakeEngine } {
+        let opts = plain(Focus.Whole)
+        opts.bg = rmbg.core.Background.Blur { radius: 4 }
+        opts.product = .Some(TRIM)
+        let cut = cut_out(photo_of(40, 30, [rmbg.core.Box { x: 10, y: 5, w: 8, h: 6 }]), opts)?
+        assert cut.image.w == 8u32 && cut.image.h == 6u32
+        // The matte was needed for the bounds but not asked for.
+        assert cut.alpha.is_empty()
+        assert FakeControl.calls() == ["infer 40x30 bg rgba alpha"]
+        let empty = cut_out(photo_of(40, 30, []), opts)?
+        assert empty.no_subject && empty.image.w == 40u32
+    }
+}
+
+test "engine failures reach the caller with their message" {
+    for name in ["infer", "composite"] {
+        provide { FakeEngine } {
+            FakeControl.break_call(name)
+            let photo = photo_of(40, 30, [])
+            let message = try {
+                let _ = cut_out(photo, plain(Focus.Area { area: Region { x: 0, y: 0, w: 9, h: 9 } }))?
+                ""
+            } catch {
+                CutoutError.Engine { cause } => cause.message.clone()
+                _ => ?
+            }
+            assert message == "fake $name"
+        }
+    }
+}
+
+priv const LIMITS: ReuseLimits = ReuseLimits { motion: 0.05, edge: 0.04, cut: 0.15, uncertain: 0.25, interval: 8 }
+
+priv fn video(reuse: Option<ReuseLimits>, smooth_cut: f32) -> VideoOptions {
+    VideoOptions {
+        bg: rmbg.core.Background.Transparent,
+        fx: rmbg.metal.Effects { feather: 0, decontaminate: false, refine_edges: false },
+        want: rmbg.metal.Want { rgba: true, alpha: false },
+        reuse,
+        smooth_cut,
+    }
+}
+
+priv fn feed(mut s: VideoMatteSession, frames: u64) needs { rmbg.metal.Engine } fails { rmbg.metal.MetalError } {
+    let rgb = std.Vec.zeroed_u8(4 * 2 * 3)
+    let out = rmbg.metal.Output.new()
+    for _ in 0u64..frames { s.process_frame(rgb.view_of(), mut out)? }
+}
+
+test "a video without reuse infers every frame" {
+    provide { FakeEngine } {
+        let s = VideoMatteSession.start(4, 2, video(.None, 0.0))?
+        feed(mut s, 3)?
+        let st = s.stats()
+        assert st.frames == 3u64 && st.keyframes == 3u64 && st.skipped == 0u64 && st.gpu_ms == 3.0
+        assert FakeControl.calls() == ["start smooth=0.0", "infer 4x2 rgba", "infer 4x2 rgba", "infer 4x2 rgba"]
+    }
+}
+
+test "still frames reuse the keyframe until the interval" {
+    provide { FakeEngine } {
+        let limits = LIMITS
+        limits.interval = 3
+        let s = VideoMatteSession.start(4, 2, video(.Some(limits), 0.5))?
+        feed(mut s, 5)?
+        let st = s.stats()
+        assert st.frames == 5u64 && st.keyframes == 2u64 && st.skipped == 3u64
+        assert st.gpu_ms == 1.0 + 0.75 * 2.0 + 1.5 + 0.75
+        assert FakeControl.calls() == [
+            "start smooth=0.5", "infer 4x2 rgba keyframe",
+            "diff 4x2", "refine 4x2 rgba",
+            "diff 4x2", "refine 4x2 rgba",
+            "diff 4x2", "infer 4x2 rgba keyframe",
+            "diff 4x2", "refine 4x2 rgba",
+        ]
+    }
+}
+
+test "each residual can force a keyframe" {
+    let still = rmbg.metal.DiffStats { mean_residual: 0.0, edge_residual: 0.0, bad_fraction: 0.0, uncertain_fraction: 0.0, gpu_ms: 0.0 }
+    assert can_reuse(LIMITS, 1, still)
+    assert !can_reuse(LIMITS, 8, still)
+    let never = LIMITS
+    never.interval = 0
+    assert !can_reuse(never, 1, still)
+
+    let cut = still
+    cut.mean_residual = 0.15
+    assert !can_reuse(LIMITS, 1, cut)
+    let edge = still
+    edge.edge_residual = 0.04
+    assert can_reuse(LIMITS, 1, edge)
+    edge.edge_residual = 0.05
+    assert !can_reuse(LIMITS, 1, edge)
+    let bad = still
+    bad.bad_fraction = 0.06
+    assert !can_reuse(LIMITS, 1, bad)
+    let unsure = still
+    unsure.uncertain_fraction = 0.3
+    assert !can_reuse(LIMITS, 1, unsure)
+    let nan = still
+    nan.uncertain_fraction = std.f32.NAN
+    assert !can_reuse(LIMITS, 1, nan)
+}
+
+test "a scene cut restarts the interval" {
+    provide { FakeEngine } {
+        FakeControl.answer_diff(0.0, 0.0, 0.0, 0.0)
+        FakeControl.answer_diff(0.9, 0.0, 0.0, 0.0)
+        let limits = LIMITS
+        limits.interval = 3
+        let s = VideoMatteSession.start(4, 2, video(.Some(limits), 0.0))?
+        feed(mut s, 6)?
+        // Keyframes 0, 2 (the cut) and 5.
+        let st = s.stats()
+        assert st.keyframes == 3u64 && st.skipped == 3u64
+        assert FakeControl.calls()[10].starts_with("infer") == false
+        assert FakeControl.calls()[11].starts_with("infer")
+    }
+}
+
+test "a failed frame is not counted" {
+    for name in ["diff", "refine"] {
+        provide { FakeEngine } {
+            let s = VideoMatteSession.start(4, 2, video(.Some(LIMITS), 0.0))?
+            feed(mut s, 1)?
+            FakeControl.break_call(name)
+            let message = try {
+                feed(mut s, 1)?
+                ""
+            } catch {
+                rmbg.metal.MetalError { message, .. } => message
+            }
+            assert message == "fake $name"
+            assert s.stats().frames == 1u64
+        }
+    }
+}
