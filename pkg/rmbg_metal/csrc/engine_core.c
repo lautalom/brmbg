@@ -666,11 +666,20 @@ static int32_t frame_finish(Engine *e, const Frame *f, const RmbgBackdrop *bg, f
     return 0;
 }
 
+// 1 / the brightest colour value. A block at a time, so that the inner loop has no exit and the
+// compiler can use vector instructions: a photo without pure white is scanned to its end.
 static float max_pixel_inverse(const uint8_t *src, uint64_t bytes, uint32_t ch) {
+    static const uint8_t COLOUR[4] = { 255, 255, 255, 0 };
     uint8_t top = 0;
-    for (uint64_t i = 0; i < bytes && top != 255; i++) {
-        if (ch == 4 && (i & 3u) == 3u) continue;
-        if (src[i] > top) top = src[i];
+    uint64_t i = 0;
+    for (; bytes - i >= 4096u && top != 255; i += 4096u) {
+        for (uint32_t k = 0; k < 4096u; k++) {
+            uint8_t v = ch == 4 ? src[i + k] & COLOUR[k & 3u] : src[i + k];
+            top = v > top ? v : top;
+        }
+    }
+    for (; i < bytes && top != 255; i++) {
+        if ((ch != 4 || (i & 3u) != 3u) && src[i] > top) top = src[i];
     }
     return top > 0 ? 1.0f / (float)top : 0.0f;
 }

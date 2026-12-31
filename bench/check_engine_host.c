@@ -19,6 +19,7 @@ static bool fail_finish, fail_reserve;
 static int live_gpus;
 static bool cpu_access[RMBG_MAX_BUFS];
 static uint64_t sizes[RMBG_MAX_BUFS];
+static float white;          // the brightest value the last frame was scaled by
 static const char *misuse;   // the first broken promise of engine_backend.h
 
 static const char *KERNEL_NAMES[RMBG_K_COUNT] = {
@@ -84,6 +85,7 @@ void rmbg_gpu_run(RmbgGpu *g, RmbgKernel k, const RmbgBind *binds, int n, const 
     if ((uint32_t)n * 8u + bytes > RMBG_MAX_ARG_BYTES || (bytes > 0 && !params)) misuse = "too many arguments";
     if (x == 0 || y == 0 || z == 0) misuse = "empty run";
     for (int i = 0; i < n; i++) need(binds[i].buf, binds[i].offset + 1u);
+    if (k == RMBG_K_LANCZOS_H) memcpy(&white, (const uint8_t *)params + bytes - 4, 4);
     note("%s ", KERNEL_NAMES[k]);
 }
 bool rmbg_gpu_finish(RmbgGpu *g, const RmbgRead *reads, int n, float *ms, char *err, size_t cap) {
@@ -281,6 +283,27 @@ static void check_arguments(void) {
     check("... completely", last_error()[0] == 0, "%s", last_error());
 }
 
+// The scan goes 4096 bytes at a time and must see the odd bytes after the last block, but no alpha.
+static void check_brightest(void) {
+    static uint8_t photo[(4096 * 2 + 40) * 4];
+    const uint32_t w = sizeof(photo) / 4;
+    float ms;
+    const struct { const char *name; uint32_t at; uint8_t value; float want; } cases[] = {
+        { "brightest: only alpha is white", 3, 255, 50 },
+        { "brightest: in the first block", 9, 200, 200 },
+        { "brightest: in the second block", 4096 + 4094, 180, 180 },
+        { "brightest: after the last block", sizeof(photo) - 2, 170, 170 },
+        { "brightest: white", 4096 * 3, 255, 255 },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        for (uint32_t i = 0; i < sizeof(photo); i++) photo[i] = (i & 3u) == 3u ? 255 : 50;
+        photo[cases[c].at] = cases[c].value;
+        static uint8_t alpha[sizeof(photo) / 4];
+        code(cases[c].name, rmbg_metal_infer(eng, photo, w, 1, 4, 0, 0, NULL, 0, 0, 0, 0, 0, NULL, 0, alpha, sizeof(alpha), &ms), 0);
+        check(cases[c].name, white == 1.0f / cases[c].want, "scaled by %g", white);
+    }
+}
+
 static void check_pass_order(void) {
     const uint32_t D = RMBG_EFFECT_DECONTAMINATE, R = RMBG_EFFECT_REFINE_EDGES, M = RMBG_EFFECT_SUPPLIED_MASK;
     infer((Call){0});
@@ -363,6 +386,7 @@ int main(void) {
     code("open", open_file(FILE_LEN), 0);
     unlink(path);
     check_arguments();
+    check_brightest();
     check_pass_order();
     check_video();
     rmbg_metal_close(eng);
