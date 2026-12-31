@@ -1570,10 +1570,10 @@ void main() {
         cand[3] = prev_vec(int(b.x), int(b.y));
         cand[4] = med + prev_vec(int(b.x), int(b.y));
     }
-    ivec2 best = ivec2(round(cand[0]));
+    ivec2 best = ivec2(roundEven(cand[0]));
     float best_cost = block_cost(b, best);
     for (int i = 1; i < 5; i++) {
-        ivec2 v = ivec2(round(cand[i]));
+        ivec2 v = ivec2(roundEven(cand[i]));
         float c = block_cost(b, v) + 0.001;
         if (c < best_cost) { best_cost = c; best = v; }
     }
@@ -1715,7 +1715,7 @@ void main() {
         float best = 1e20;
         for (int k = 0; k < 5; k++) {
             vec2 c = k < 4 ? n[k] : v;
-            cost[k] = match_cost(pos, ivec2(round(c)));
+            cost[k] = match_cost(pos, ivec2(roundEven(c)));
             best = min(best, cost[k]);
         }
         float sum = 0.0, wsum = 0.0;
@@ -1796,7 +1796,7 @@ void main() {
     vec2 v = mix(mix(motion_vec(i.x, i.y), motion_vec(i.x + 1, i.y), t.x),
                  mix(motion_vec(i.x, i.y + 1), motion_vec(i.x + 1, i.y + 1), t.x), t.y);
     ivec2 pos = ivec2(gid);
-    ivec2 mv = ivec2(round(v));
+    ivec2 mv = ivec2(roundEven(v));
     ivec2 hi = ivec2(int(pc.src_w) - 1, int(pc.src_h) - 1);
     ivec2 from = pos + mv;
     if (any(lessThan(from, ivec2(0))) || any(greaterThan(from, hi))) return;

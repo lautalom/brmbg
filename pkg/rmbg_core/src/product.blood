@@ -95,11 +95,11 @@ priv fn min_f64(a: f64, b: f64) -> f64 {
     if a < b { a } else { b }
 }
 
-priv fn pad_pixels(opts: ProductOptions, base: u32) -> u32 {
-    if opts.pad_percent {
-        round_u32(base.to_f64() * opts.pad.to_f64() / 100.0)
+pub fn pad_pixels(pad: u32, percent: bool, base: u32) -> u32 {
+    if percent {
+        round_u32(base.to_f64() * pad.to_f64() / 100.0)
     } else {
-        opts.pad
+        pad
     }
 }
 
@@ -124,7 +124,7 @@ pub fn plan_layout(w: u32, h: u32, bounds: Option<Box>, opts: ProductOptions) ->
         if cw.to_u64() * ch.to_u64() > MAX_OUTPUT_PIXELS {
             fail ImageError.PixelLimit { w: cw, h: ch }
         }
-        let p = pad_pixels(opts, if cw < ch { cw } else { ch })
+        let p = pad_pixels(opts.pad, opts.pad_percent, if cw < ch { cw } else { ch })
         if p.to_u64() * 2u64 >= (if cw < ch { cw } else { ch }).to_u64() {
             fail ImageError.InvalidDimensions
         }
@@ -149,7 +149,7 @@ pub fn plan_layout(w: u32, h: u32, bounds: Option<Box>, opts: ProductOptions) ->
     }
 
     let src = if opts.trim { subject } else { full }
-    let margin = pad_pixels(opts, longer(src.w, src.h))
+    let margin = pad_pixels(opts.pad, opts.pad_percent, longer(src.w, src.h))
     if opts.trim && shadow && shadow_reach(side) > margin {
         margin = shadow_reach(side)
     }

@@ -90,6 +90,15 @@ priv fn parse_f32_flag(val: str, flag: str) -> f32 fails { CliError } {
     v.to_f32()
 }
 
+// 0 or more. NaN would make every comparison with the threshold false.
+priv fn parse_threshold(val: str, flag: str) -> f32 fails { CliError } {
+    let v = parse_f32_flag(val, flag)?
+    if (!(v >= 0.0 && v <= 1000.0)) { fail CliError { message: "$flag must be in 0..=1000, got $val" } }
+    v
+}
+
+priv const MAX_FEATHER: u64 = 256
+
 priv fn parse_args(args: [str]) -> Config fails { CliError } {
     let cfg = default_config()
     let i: u64 = 0
@@ -129,7 +138,9 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
         } else if (a == "--feather") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --feather" } }
-            cfg.feather = parse_u64_flag(args[i], "--feather")?.to_u32()
+            let radius = parse_u64_flag(args[i], "--feather")?
+            if (radius > MAX_FEATHER) { fail CliError { message: "--feather must be in 0..=$MAX_FEATHER" } }
+            cfg.feather = radius.to_u32()
         } else if (a == "--raw-alpha") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --raw-alpha" } }
@@ -141,15 +152,15 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
         } else if (a == "--motion-thresh") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --motion-thresh" } }
-            cfg.motion_thresh = parse_f32_flag(args[i], "--motion-thresh")?
+            cfg.motion_thresh = parse_threshold(args[i], "--motion-thresh")?
         } else if (a == "--edge-thresh") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --edge-thresh" } }
-            cfg.edge_thresh = parse_f32_flag(args[i], "--edge-thresh")?
+            cfg.edge_thresh = parse_threshold(args[i], "--edge-thresh")?
         } else if (a == "--cut-thresh") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --cut-thresh" } }
-            cfg.cut_thresh = parse_f32_flag(args[i], "--cut-thresh")?
+            cfg.cut_thresh = parse_threshold(args[i], "--cut-thresh")?
         } else if (a == "--keyframe-interval") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --keyframe-interval" } }
@@ -202,7 +213,7 @@ priv fn parse_args(args: [str]) -> Config fails { CliError } {
         } else if (a == "--uncertain-thresh") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --uncertain-thresh" } }
-            cfg.uncertain_thresh = parse_f32_flag(args[i], "--uncertain-thresh")?
+            cfg.uncertain_thresh = parse_threshold(args[i], "--uncertain-thresh")?
         } else if (a == "--quality") {
             i += 1
             if (i >= args.len()) { fail CliError { message: "missing value for --quality" } }

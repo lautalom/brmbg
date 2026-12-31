@@ -125,7 +125,7 @@ Same clip, decoded and encoded to H.264 MP4 on a solid background, so these are 
 | `--delta-skip` | 16.90 FPS | 17.54 FPS |
 | Keyframes / skipped | 196 / 104 | 163 / 137 |
 
-The v2 binary is 1,251,954 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
+The v2 binary is 1,251,970 bytes (v0.1.0: 820,818). PNG cutouts of the five photos are byte-identical to v0.1.0 on the same Mac when no v2 options are used.
 
 Largest difference between Linux and Mac masks, in 8-bit levels:
 
@@ -220,7 +220,7 @@ With `--bg '#ffffff'`, in bytes:
 
 1. `blood check`: `ok: check` (macOS and Linux).
 2. `blood lint`: `ok: 0 lint findings` (macOS and Linux).
-3. `blood test`: `63/63` passed on macOS Metal and on Linux Radeon 890M Vulkan.
+3. `blood test`: `64/64` passed on macOS Metal and on Linux Radeon 890M Vulkan.
 4. `package.blood` capabilities omit `.Net` across all three packages:
    - `pkg/rmbg_core/package.blood`: `caps: []`, `test_caps: []`, `Dep { name: "image", source: .Blood, caps: [] }`
    - `pkg/rmbg_metal/package.blood`: `caps: []`, `test_caps: []`, `ffi: Ffi { symbols: ["rmbg_metal_*"], ... }`

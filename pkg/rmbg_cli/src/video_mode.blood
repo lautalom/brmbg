@@ -69,14 +69,24 @@ priv fn display_sar(sar: str, turned: bool) -> str {
     "${parts[0]}/${parts[1]}"
 }
 
+// "file:" keeps a name that starts with "-", contains ":" or looks like a URL a plain file.
+priv fn ffmpeg_file(path: str) -> str {
+    "file:$path"
+}
+
+// Input arguments: local files only, including anything the file itself refers to.
+priv fn push_file_input(mut args: Vec<str>, path: str) {
+    push_args(mut args, ["-protocol_whitelist", "file", "-i", ffmpeg_file(path)])
+}
+
 priv fn run_ffprobe(path: str, streams: str, entries: str) -> str needs { std.sys.Process } fails { CliError } {
     let args: Vec<str> = [
         "-v", "error",
         "-select_streams", streams.clone(),
         "-show_entries", entries.clone(),
         "-of", "default=nw=1",
-        path.clone(),
     ]
+    push_file_input(mut args, path)
     let out = try { std.sys.Process.run(make_cmd("ffprobe", move args))? } catch {
         std.sys.IoError { .. } => fail CliError { message: "ffprobe io failed on $path" }
         std.sys.Nonzero { output } => {
@@ -167,11 +177,12 @@ priv fn resolve_codec(codec: str, container: str, transparent: bool) -> str fail
 priv fn check_video_request(cfg: Config) needs { std.sys.Fs } fails { CliError } {
     if (cfg.bench || cfg.in_path.is_empty() || cfg.out_path.is_empty()) { return }
     if (!is_video_path(cfg.in_path) || is_dir(cfg.in_path)) { return }
-    if (cfg.in_path == cfg.out_path) {
-        fail CliError { message: "--out must differ from --in" }
-    }
+    refuse_overwrite([cfg.in_path.clone(), cfg.bg_arg.clone()], [cfg.out_path.clone()])?
     let container = out_container(cfg.out_path)?
     let _ = resolve_codec(cfg.codec, container, is_transparent_bg(cfg.bg_arg))?
+    if (cfg.smooth && cfg.cut_thresh <= 0.0) {
+        fail CliError { message: "--smooth needs a --cut-thresh above 0" }
+    }
 }
 
 priv fn audio_copies(codec: str, container: str) -> bool {
@@ -404,7 +415,9 @@ priv fn process_video(
     let container = if (write_out) { out_container(out_path)? } else { "" }
     let codec = if (write_out) { resolve_codec(cfg.codec, container, transparent)? } else { "" }
 
-    let dec_args: Vec<str> = ["-v", "error", "-xerror", "-i", in_path.clone(), "-map", "0:v:0", "-vf", decoder_filter(vp)]
+    let dec_args: Vec<str> = ["-v", "error", "-xerror"]
+    push_file_input(mut dec_args, in_path)
+    push_args(mut dec_args, ["-map", "0:v:0", "-vf", decoder_filter(vp)])
     if (cfg.video_frames > 0) {
         dec_args.push("-frames:v")
         dec_args.push("${cfg.video_frames}")
@@ -440,13 +453,12 @@ priv fn process_video(
                 enc_args.push("-t")
                 enc_args.push(frames_seconds(cfg.video_frames, vp.fps_str))
             }
-            enc_args.push("-i")
-            enc_args.push(in_path.clone())
+            push_file_input(mut enc_args, in_path)
         }
         push_args(mut enc_args, ["-map", "0:v:0", "-map_chapters", "-1"])
         push_audio_args(mut enc_args, vp.audio.view_of(), container)
         push_video_args(mut enc_args, vp, codec, container, transparent)
-        enc_args.push(out_path.clone())
+        enc_args.push(ffmpeg_file(out_path))
         let enc_cmd = make_cmd("ffmpeg", move enc_args)
         let enc = try { std.sys.spawn_io(enc_cmd, std.sys.SpawnOptions.piped())? } catch {
             std.sys.IoError { .. } => {

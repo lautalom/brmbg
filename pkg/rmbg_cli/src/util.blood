@@ -24,7 +24,7 @@ priv fn lower_ascii(s: str) -> str {
 
 priv fn is_video_path(path: str) -> bool {
     let lp = lower_ascii(path)
-    lp.ends_with(".mp4") || lp.ends_with(".mov") || lp.ends_with(".webm") || lp.ends_with(".mkv") || lp.ends_with(".avi")
+    lp.ends_with(".mp4") || lp.ends_with(".m4v") || lp.ends_with(".mov") || lp.ends_with(".webm") || lp.ends_with(".mkv") || lp.ends_with(".avi")
 }
 
 priv fn is_image_name(name: str) -> bool {
@@ -270,8 +270,7 @@ priv fn parse_product(cfg: Config) -> rmbg.core.ProductOptions fails { CliError 
         if (cw == 0 || ch == 0) { fail CliError { message: "--canvas sides must be at least 1" } }
         if (cw.to_u64() * ch.to_u64() > 64000000) { fail CliError { message: "--canvas is limited to 64 million pixels" } }
         let short = if (cw < ch) { cw } else { ch }
-        let no_room = if (percent) { pad >= 50 } else { pad.to_u64() * 2 >= short.to_u64() }
-        if (no_room) { fail CliError { message: "--pad ${cfg.pad} leaves no room inside --canvas ${cfg.canvas}" } }
+        if (rmbg.core.pad_pixels(pad, percent, short).to_u64() * 2 >= short.to_u64()) { fail CliError { message: "--pad ${cfg.pad} leaves no room inside --canvas ${cfg.canvas}" } }
     }
     let opacity: f32 = 0.0
     if (cfg.shadow) {

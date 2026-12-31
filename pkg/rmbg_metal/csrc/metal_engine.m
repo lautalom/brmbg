@@ -2185,6 +2185,39 @@ void rmbg_metal_close(uint64_t handle) {
         eng->decon_buf = nil;
         eng->key_src_buf = nil;
         eng->key_alpha_buf = nil;
+        eng->pso_lanczos_h = nil;
+        eng->pso_lanczos_v = nil;
+        eng->pso_conv_in = nil;
+        eng->pso_conv_sg = nil;
+        eng->pso_conv_halo_n64 = nil;
+        eng->pso_blur_h = nil;
+        eng->pso_blur_v = nil;
+        eng->pso_conv_out1 = nil;
+        eng->pso_maxpool = nil;
+        eng->pso_upsample_v4 = nil;
+        eng->pso_upsample_s = nil;
+        eng->pso_concat = nil;
+        eng->pso_add = nil;
+        eng->pso_reset_mm = nil;
+        eng->pso_sigmoid_mm = nil;
+        eng->pso_composite = nil;
+        eng->pso_feather_h = nil;
+        eng->pso_feather_v = nil;
+        eng->pso_apply_comp = nil;
+        eng->pso_luma = nil;
+        eng->pso_motion = nil;
+        eng->pso_compose = nil;
+        eng->pso_stats = nil;
+        eng->pso_warp = nil;
+        eng->pso_smooth = nil;
+        eng->pso_refine_down = nil;
+        eng->pso_refine_color = nil;
+        eng->pso_refine_fit = nil;
+        eng->pso_refine_mean = nil;
+        eng->pso_composite_refine = nil;
+        eng->pso_decon_seed = nil;
+        eng->pso_decon_reduce = nil;
+        eng->pso_decon_fill = nil;
         free(eng->slots);
         free(eng->tensors);
         free(eng->ops);
@@ -2311,9 +2344,14 @@ static void decon_bind_apply(RmbgMetalEngine *e, id<MTLComputeCommandEncoder> en
     [enc setBuffer:on ? e->decon_buf : e->minmax_buf offset:on ? (NSUInteger)l->off[n] : 0 atIndex:7];
 }
 
+// Drops the keyframe and the previous frame; the next frame must be a keyframe.
+static void temporal_forget(RmbgMetalEngine *e) {
+    e->has_keyframe = e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
+}
+
 static bool temporal_ensure(RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
     if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
-        e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
+        temporal_forget(e);
         e->t_w = w; e->t_h = h; e->t_ch = ch;
     }
     size_t q_bytes = (size_t)(w / 4u + 1u) * (size_t)(h / 4u + 1u) * 4u;
@@ -2414,8 +2452,7 @@ int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh) {
     if (!handle) return -1;
     RmbgMetalEngine *e = (RmbgMetalEngine *)(uintptr_t)handle;
     e->smooth_cut = cut_thresh;
-    e->has_smooth_prev = 0;
-    e->has_q_prev = 0;
+    temporal_forget(e);
     return 0;
 }
 
@@ -2451,9 +2488,11 @@ int32_t rmbg_metal_infer(
         else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
         if (out_alpha_cap == 0) out_alpha = NULL;
         else if (out_alpha && out_alpha_cap < pix_count) return -21;
+        if (rmbg_bad_composite_args(src_w, src_h, eng->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
 
         uint32_t supplied = (effect_flags & RMBG_EFFECT_SUPPLIED_MASK) != 0u ? 1u : 0u;
         if (supplied && !out_alpha) return -24;
+        if (supplied && save_as_keyframe) return -1;
 
         id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
         if (!sbuf) return -2;
@@ -2478,7 +2517,7 @@ int32_t rmbg_metal_infer(
         id<MTLBuffer> tmp_a = (feather_radius > 0)
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
-        if (!out_r || !out_a || !tmp_a) return -4;
+        if (!bbuf || !out_r || !out_a || !tmp_a) return -4;
         if (supplied) memcpy([out_a contents], out_alpha, pix_count);
         uint32_t do_refine = (!supplied && (effect_flags & RMBG_EFFECT_REFINE_EDGES) != 0u) ? 1u : 0u;
         id<MTLBuffer> rbuf = nil;
@@ -2495,6 +2534,7 @@ int32_t rmbg_metal_infer(
             set_err(eng->last_err, sizeof(eng->last_err), "failed allocating decontamination buffer");
             return -2;
         }
+        if (save_as_keyframe) eng->has_keyframe = 0;
         if (save_as_keyframe &&
             (!ensure_shared_buf(eng->device, &eng->key_src_buf, &eng->key_src_cap, src_bytes) ||
              !ensure_shared_buf(eng->device, &eng->key_alpha_buf, &eng->key_alpha_cap, pix_count))) {
@@ -2802,17 +2842,17 @@ int32_t rmbg_metal_infer(
 
         [enc endEncoding];
 
-        if (save_as_keyframe) {
-            eng->key_w = src_w; eng->key_h = src_h; eng->key_ch = src_ch;
-            eng->has_keyframe = 1;
-        }
-
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] != MTLCommandBufferStatusCompleted) {
             NSError *e = [cb error];
+            temporal_forget(eng);
             set_err(eng->last_err, sizeof(eng->last_err), e ? [[e localizedDescription] UTF8String] : "GPU execution failed");
             return -6;
+        }
+        if (save_as_keyframe) {
+            eng->key_w = src_w; eng->key_h = src_h; eng->key_ch = src_ch;
+            eng->has_keyframe = 1;
         }
         if (out_gpu_ms) {
             *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
@@ -2844,6 +2884,7 @@ int32_t rmbg_metal_video_diff(
         memcpy([sbuf contents], src_pixels, src_bytes);
 
         if (!temporal_ensure(eng, src_w, src_h, src_ch)) return -3;
+        if (!eng->has_q_prev) return -2;
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2861,7 +2902,10 @@ int32_t rmbg_metal_video_diff(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -4;
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            temporal_forget(eng);
+            return -4;
+        }
         eng->diff_ready = 1;
         memcpy(out_stats4, [eng->stats_buf contents], 4 * sizeof(float));
         if (out_gpu_ms) {
@@ -2903,6 +2947,7 @@ int32_t rmbg_metal_video_delta_refine(
         else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
         if (out_alpha_cap == 0) out_alpha = NULL;
         else if (out_alpha && out_alpha_cap < pix_count) return -21;
+        if (rmbg_bad_composite_args(src_w, src_h, eng->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
 
         id<MTLBuffer> sbuf = ensure_shared_buf(eng->device, &eng->src_buf, &eng->src_cap, src_bytes);
         if (!sbuf) return -3;
@@ -2926,6 +2971,7 @@ int32_t rmbg_metal_video_delta_refine(
         id<MTLBuffer> tmp_a = (feather_radius > 0)
             ? ensure_shared_buf(eng->device, &eng->tmp_alpha_buf, &eng->tmp_alpha_cap, pix_count)
             : out_a;
+        if (!bbuf || !out_r || !out_a || !tmp_a) return -4;
         uint32_t need_post = (feather_radius > 0u || do_decon != 0u || smooth != 0u) ? 1u : 0u;
         if (!temporal_ensure(eng, src_w, src_h, src_ch)) return -3;
         DeconLevels decon = decon_levels(src_w, src_h);
@@ -3014,7 +3060,10 @@ int32_t rmbg_metal_video_delta_refine(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -5;
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            temporal_forget(eng);
+            return -5;
+        }
         if (out_gpu_ms) {
             *out_gpu_ms = (float)(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
         }

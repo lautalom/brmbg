@@ -245,7 +245,15 @@ refuse "prores in webm refused" ".webm cannot hold prores" --out x.webm --codec 
 refuse "qtrle in mp4 refused" ".mp4 cannot hold qtrle" --out x.mp4 --codec qtrle --bg '#000000'
 refuse "vp9 in mov refused" ".mov cannot hold vp9" --out x.mov --codec vp9
 refuse "unknown extension refused" "unsupported video output" --out x.gif
-refuse "output over input refused" "must differ" --out still.mp4 --bg '#000000'
+refuse "output over input refused" "overwrite an input" --out still.mp4 --bg '#000000'
+refuse "output over input refused, other spelling" "overwrite an input" --out ./still.mp4 --bg '#000000'
+ln -s still.mp4 link.mp4
+refuse "output linking to the input refused" "overwrite an input" --out link.mp4 --bg '#000000'
+cp "$PHOTO" bg.jpg && ln -s bg.jpg bg.mp4
+refuse "output linking to the --bg image refused" "overwrite an input" --out bg.mp4 --bg bg.jpg
+refuse "NaN threshold refused" "--motion-thresh must be" --out x.mov --motion-thresh nan
+refuse "negative threshold refused" "--edge-thresh must be" --out x.mov --edge-thresh -1
+refuse "--smooth with a zero cut threshold refused" "--smooth needs" --out x.mov --smooth --cut-thresh 0
 refuse "unknown codec refused" "invalid --codec" --out x.mov --codec av1
 
 # Failures: nonzero exit and ffmpeg's own message.
@@ -256,6 +264,13 @@ broken() { # name, expected stderr fragment, args...
     code=$?
     if [ "$code" != 0 ] && [[ "$out" == *"$msg"* ]]; then pass "$name"; else fail "$name" "code=$code $(echo "$out" | tail -3 | tr '\n' ' ')"; fi
 }
+for name in -dash.mp4 a_12:00.mp4 clip.m4v; do
+    cp ./still.mp4 "./$name"
+    check "input named $name" run --in "$name" --out "./named.mp4" --bg '#000000' --video-frames 3
+done
+check "output named -o_12:00.mp4" run --in still.mp4 --out -o_12:00.mp4 --bg '#000000' --video-frames 3
+check "output with that name exists" test -s ./-o_12:00.mp4
+broken "a URL is a missing file, not a download" "No such file or directory" --in http://127.0.0.1:9/still.mp4 --out url.mov
 half() { head -c $(($(wc -c < "$1") / 2)) "$1" > "$2"; }
 gen -i still.mp4 -c copy -movflags +faststart fast.mp4
 gen -i still.mp4 -c copy full.mkv

@@ -291,6 +291,9 @@ check "pipe: stdin to stdout is byte-identical, status on stderr" piped
 piped_webp() { run --in - --out - --format webp --stats <up.jpg >pipe.webp 2>pipe.err && cmp pipe.webp up.webp && grep -q '^stats' pipe.err; }
 check "pipe: --format webp" piped_webp
 check "pipe: batch refuses --out -" fails_with "directory of inputs" run --in in --out -
+check "no room for percent padding after rounding" fails_with "leaves no room" run --in up.jpg --canvas 50x50 --pad 49% --out x.png
+check "feather over the limit" fails_with "0..=256" run --in up.jpg --feather 4294967296 --out x.png
+check "missing --in and --out fail before the model is opened" fails_with "missing required" "$BIN" --model "$work/none.rmbg"
 check "pipe: garbage on stdin fails cleanly" fails_with "failed to decode" run --in - --out x.png <broken/b.jpg
 
 # Zoom and region. A small subject on a large plain frame is what --zoom is for.

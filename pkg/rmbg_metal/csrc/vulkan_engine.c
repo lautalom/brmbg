@@ -1570,9 +1570,14 @@ static void record_decontaminate(struct RmbgMetalEngine *e, const DeconLevels *l
     }
 }
 
+// Drops the keyframe and the previous frame; the next frame must be a keyframe.
+static void temporal_forget(struct RmbgMetalEngine *e) {
+    e->has_keyframe = e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
+}
+
 static bool temporal_ensure(struct RmbgMetalEngine *e, uint32_t w, uint32_t h, uint32_t ch) {
     if (e->t_w != w || e->t_h != h || e->t_ch != ch) {
-        e->has_q_prev = e->has_field = e->has_smooth_prev = e->diff_ready = 0;
+        temporal_forget(e);
         e->t_w = w; e->t_h = h; e->t_ch = ch;
     }
     uint64_t q_bytes = (uint64_t)(w / 4u + 1u) * (uint64_t)(h / 4u + 1u) * 4u;
@@ -1653,8 +1658,7 @@ int32_t rmbg_metal_video_set_smooth(uint64_t handle, float cut_thresh) {
     if (!handle) return -1;
     struct RmbgMetalEngine *e = (struct RmbgMetalEngine *)(uintptr_t)handle;
     e->smooth_cut = cut_thresh;
-    e->has_smooth_prev = 0;
-    e->has_q_prev = 0;
+    temporal_forget(e);
     return 0;
 }
 
@@ -1689,9 +1693,11 @@ int32_t rmbg_metal_infer(
     else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
     if (out_alpha_cap == 0) out_alpha = NULL;
     else if (out_alpha && out_alpha_cap < pix_count) return -21;
+    if (rmbg_bad_composite_args(src_w, src_h, e->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
 
     uint32_t supplied = (effect_flags & RMBG_EFFECT_SUPPLIED_MASK) != 0u ? 1u : 0u;
     if (supplied && !out_alpha) return -24;
+    if (supplied && save_as_keyframe) return -1;
 
     uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
     uint32_t smooth = e->smooth_cut > 0.0f ? 1u : 0u;
@@ -1735,6 +1741,7 @@ int32_t rmbg_metal_infer(
         return -2;
     }
     if (save_as_keyframe) {
+        e->has_keyframe = 0;
         if (!ensure_dev_buf(e, &e->key_src_dev, src_bytes) ||
             !ensure_dev_buf(e, &e->key_alpha_dev, pix_count)) {
             return -5;
@@ -1949,11 +1956,6 @@ int32_t rmbg_metal_infer(
         dispatch(e, P_APPLY_COMP, &ac, sizeof(ac), div_up(src_w, 16u), div_up(src_h, 16u), 1u);
     }
 
-    if (save_as_keyframe) {
-        e->key_w = src_w; e->key_h = src_h; e->key_ch = src_ch;
-        e->has_keyframe = 1;
-    }
-
     if (out_rgba || out_alpha) {
         barrier_compute_to_xfer(e);
         if (out_rgba) copy_buf(e, &e->out_rgba_dev, &e->out_rgba_host, rgba_bytes);
@@ -1962,8 +1964,13 @@ int32_t rmbg_metal_infer(
     }
 
     if (!submit_wait(e, true, t0, out_gpu_ms)) {
+        temporal_forget(e);
         set_err(e->last_err, sizeof(e->last_err), "Vulkan execution failed");
         return -6;
+    }
+    if (save_as_keyframe) {
+        e->key_w = src_w; e->key_h = src_h; e->key_ch = src_ch;
+        e->has_keyframe = 1;
     }
     if (out_rgba) memcpy(out_rgba, e->out_rgba_host.mapped, rgba_bytes);
     if (out_alpha) memcpy(out_alpha, e->out_alpha_host.mapped, pix_count);
@@ -1989,6 +1996,7 @@ int32_t rmbg_metal_video_diff(
         !temporal_ensure(e, src_w, src_h, src_ch)) {
         return -3;
     }
+    if (!e->has_q_prev) return -2;
     memcpy(e->src_host.mapped, src_pixels, src_bytes);
 
     double t0 = now_ms();
@@ -2010,7 +2018,10 @@ int32_t rmbg_metal_video_diff(
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
     };
     e->vkCmdPipelineBarrier(e->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    if (!submit_wait(e, true, t0, out_gpu_ms)) return -4;
+    if (!submit_wait(e, true, t0, out_gpu_ms)) {
+        temporal_forget(e);
+        return -4;
+    }
     e->diff_ready = 1;
     memcpy(out_stats4, e->stats_host.mapped, 4u * sizeof(float));
     return 0;
@@ -2047,6 +2058,7 @@ int32_t rmbg_metal_video_delta_refine(
     else if (out_rgba && out_rgba_cap < rgba_bytes) return -20;
     if (out_alpha_cap == 0) out_alpha = NULL;
     else if (out_alpha && out_alpha_cap < pix_count) return -21;
+    if (rmbg_bad_composite_args(src_w, src_h, e->header.input_w, bg_mode, bg_rgba, bg_w, bg_h, feather_radius, out_rgba)) return -1;
 
     uint32_t do_decon = ((effect_flags & RMBG_EFFECT_DECONTAMINATE) != 0u && out_rgba != NULL) ? 1u : 0u;
     uint32_t smooth = e->smooth_cut > 0.0f ? 1u : 0u;
@@ -2161,7 +2173,10 @@ int32_t rmbg_metal_video_delta_refine(
         if (out_alpha) copy_buf(e, &e->out_alpha_dev, &e->out_alpha_host, pix_count);
         barrier_xfer_to_host(e);
     }
-    if (!submit_wait(e, true, t0, out_gpu_ms)) return -5;
+    if (!submit_wait(e, true, t0, out_gpu_ms)) {
+        temporal_forget(e);
+        return -5;
+    }
     if (out_rgba) memcpy(out_rgba, e->out_rgba_host.mapped, rgba_bytes);
     if (out_alpha) memcpy(out_alpha, e->out_alpha_host.mapped, pix_count);
     return 0;

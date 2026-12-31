@@ -50,9 +50,9 @@ The v0.1.0 download has none of the options marked (v2). They need a build from 
 cat photo.jpg | ./brmbg --in - --out - > cut.png
 ```
 
-`--model` is optional (v2). Without it, brmbg uses `$BRMBG_MODEL`, then looks for `isnet-general-use.fp16.rmbg` next to the executable and in `$XDG_DATA_HOME/brmbg/` (`~/.local/share/brmbg/` by default). In v0.1.0, pass `--model isnet-general-use.fp16.rmbg`.
+`--model` is optional (v2). Without it, brmbg uses `$BRMBG_MODEL` (an error if that file is missing). If the variable is not set, it looks for `isnet-general-use.fp16.rmbg` next to the executable and in `$XDG_DATA_HOME/brmbg/` (`~/.local/share/brmbg/` by default). In v0.1.0, pass `--model isnet-general-use.fp16.rmbg`.
 
-Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientation is applied (v2). Output is PNG, or lossless WebP when `--out` ends in `.webp` (v2, 16384 px per side at most). With `--in -` or `--out -` (v2, single images only) status text goes to stderr; `--format webp` or `--format jpg` selects the format for stdout.
+Input can be JPEG, PNG or WebP (v2), up to 67,108,864 pixels, and EXIF orientation is applied (v2). Output is PNG, or lossless WebP when `--out` ends in `.webp` (v2, 16384 px per side at most). `--in -` and `--out -` (v2) work with single images only. With `--out -`, status text goes to stderr; `--format webp` or `--format jpg` selects the format for stdout.
 
 `--out x.jpg` (v2) writes a JPEG. JPEG has no transparency, so it needs `--bg` with a color, an image or `blur:<r>`. `--quality 1..100` defaults to `92`. Any other extension, such as `.bmp`, is an error unless `--format` is given; a name without an extension is written as PNG.
 
@@ -102,7 +102,7 @@ One engine is loaded for the whole directory. A file that fails is reported on s
 ./brmbg --in clip.mp4 --out out.mp4 --bg "#FFFFFF"
 ```
 
-Needs `ffmpeg` and `ffprobe`. In v2, source audio is kept (copied when the container accepts the codec, otherwise converted), rotated phone clips come out upright, and an `ffmpeg` failure gives a nonzero exit code with its error text.
+Needs `ffmpeg` and `ffprobe`. Input and output are local files, not URLs. In v2, source audio is kept (copied when the container accepts the codec, otherwise converted), rotated phone clips come out upright, and an `ffmpeg` failure gives a nonzero exit code with its error text.
 
 `--codec auto|prores|vp9|qtrle|h264` (v2) sets the video codec:
 
@@ -141,7 +141,7 @@ Raising the thresholds is faster and less accurate. Values tuned for v0.1.0 do n
 - `pkg/rmbg_core` (`caps: []`, pure Blood): `pkg/image` codec wrapper, `.rmbg` v1 manifest/CRC-32 validator, resize/normalize, NaN/Inf-safe alpha sanitization and feathering, RGBA compositing, `TemporalScheduler`, IoU/MAE metrics, and JSONL benchmark structs.
 - `pkg/rmbg_metal` (`caps: []`, `ffi: ["rmbg_metal_*"]`): Cross-platform GPU engine behind a `linear struct MetalEngine` (compile-time leak prevention).
   - macOS (`csrc/metal_engine.m`): Objective-C/Metal backend compiled against `Metal.framework` and `Foundation.framework`. Memory-maps `.rmbg` weights zero-copy with `newBufferWithBytesNoCopy:` (16 KiB aligned) and compiles MSL kernels at runtime via `newLibraryWithSource:` (no `Xcode.app` required).
-  - Linux (`csrc/vulkan_engine.c`, `csrc/kernels.comp`): Vulkan 1.2 backend using buffer device addresses, 128-byte push constants, and 33 precompiled SPIR-V compute shaders (including `VK_VALVE_shader_mixed_float_dot_product` variants with portable FP16 fallback). Loads `libvulkan.so.1` at runtime with `dlopen` and compiles against bundled Apache-2.0 Khronos headers (`csrc/vulkan`, `csrc/vk_video`).
+  - Linux (`csrc/vulkan_engine.c`, `csrc/kernels.comp`): Vulkan 1.2 backend using buffer device addresses, 128-byte push constants, and 36 precompiled SPIR-V compute shaders (including `VK_VALVE_shader_mixed_float_dot_product` variants with portable FP16 fallback). Loads `libvulkan.so.1` at runtime with `dlopen` and compiles against bundled Apache-2.0 Khronos headers (`csrc/vulkan`, `csrc/vk_video`).
 - `pkg/rmbg_cli` (`caps: [.Fs, .Stdio, .Env, .Process, .Clock]`, no `.Net`): CLI for single images, batch directories, streaming `ffmpeg` video, `--bg blur:<r>`, `--decontaminate`, `--stats`, and `--bench` JSONL output.
 
 ## Zero-network guarantee

@@ -72,6 +72,7 @@ test "parse_hex_rgb and parse_blur_radius" {
 test "path helpers" {
     assert is_video_path("clip.MP4")
     assert is_video_path("out.mov")
+    assert is_video_path("clip.m4v")
     assert !is_video_path("photo.jpg")
     assert is_image_name("PHOTO.JPEG")
     assert is_image_name("mask.png")
@@ -298,4 +299,24 @@ test "parse_args --zoom and --region" {
     } catch {
         e => assert false
     }
+}
+
+priv fn rejects(args: [str]) -> bool {
+    try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        CliError { .. } => true
+    }
+}
+
+test "thresholds and feather reject values that break the engine" {
+    for bad in ["nan", "-0.1", "inf", "1e40"] {
+        assert rejects(["--motion-thresh", bad.clone()])
+        assert rejects(["--cut-thresh", bad.clone()])
+    }
+    assert !rejects(["--motion-thresh", "0", "--edge-thresh", "2.5"])
+    assert rejects(["--feather", "257"])
+    assert rejects(["--feather", "4294967296"])
+    assert !rejects(["--feather", "256"])
 }
